@@ -1,0 +1,441 @@
+import { relations } from 'drizzle-orm';
+import {
+  bigint,
+  boolean,
+  integer,
+  jsonb,
+  pgTable,
+  serial,
+  text,
+  timestamp,
+} from 'drizzle-orm/pg-core';
+
+export const users = pgTable('users', {
+  id: serial('id').primaryKey(),
+  uid: text('uid').notNull().unique(),
+  email: text('email').notNull(),
+  displayName: text('display_name').default(''),
+  role: text('role').notNull().default('citizen'), // 'citizen' | 'lawyer'
+  subscriptionTier: text('subscription_tier').notNull().default('public'), // 'public' | 'premium'
+  preferredLang: text('preferred_lang').notNull().default('en'), // 'en' | 'si' | 'ta'
+  dailyTokensUsed: integer('daily_tokens_used').notNull().default(0),
+  lastTokenReset: text('last_token_reset').notNull().default(''),
+  pdpaConsentAt: timestamp('pdpa_consent_at'),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const consentLogs = pgTable('consent_logs', {
+  id: serial('id').primaryKey(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  consentType: text('consent_type').notNull(),
+  language: text('language').notNull().default('en'),
+  granted: boolean('granted').notNull().default(true),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const primaryLegislation = pgTable('primary_legislation', {
+  id: serial('id').primaryKey(),
+  code: text('code').notNull().unique(),
+  category: text('category').notNull(), // 'constitution' | 'act' | 'ordinance' | 'amendment'
+  titleEn: text('title_en').notNull(),
+  titleSi: text('title_si').notNull(),
+  titleTa: text('title_ta').notNull(),
+  actNumber: text('act_number').notNull(),
+  commencementDate: text('commencement_date').notNull(),
+  authorityTier: integer('authority_tier').notNull().default(2),
+  status: text('status').notNull().default('in_force'),
+  summaryEn: text('summary_en').notNull(),
+  summarySi: text('summary_si').notNull(),
+  summaryTa: text('summary_ta').notNull(),
+  sourceUrl: text('source_url').notNull(),
+  dateChecked: text('date_checked').notNull(),
+  verificationState: text('verification_state').notNull().default('verified'),
+});
+
+export const legislationProvisions = pgTable('legislation_provisions', {
+  id: serial('id').primaryKey(),
+  legislationId: integer('legislation_id')
+    .references(() => primaryLegislation.id, { onDelete: 'cascade' })
+    .notNull(),
+  parentId: integer('parent_id'),
+  provisionNumber: text('provision_number').notNull(),
+  levelType: text('level_type').notNull(), // 'article' | 'section' | 'rule' | 'schedule'
+  titleEn: text('title_en').notNull(),
+  titleSi: text('title_si').notNull(),
+  titleTa: text('title_ta').notNull(),
+  textEn: text('text_en').notNull(),
+  textSi: text('text_si').notNull(),
+  textTa: text('text_ta').notNull(),
+  effectiveFrom: text('effective_from').notNull().default('1978-09-07'),
+  effectiveTo: text('effective_to'),
+});
+
+export const gazetteNotifications = pgTable('gazette_notifications', {
+  id: serial('id').primaryKey(),
+  gazetteNumber: text('gazette_number').notNull().unique(),
+  type: text('type').notNull(), // 'ordinary' | 'extraordinary' | 'rule'
+  publishedDate: text('published_date').notNull(),
+  titleEn: text('title_en').notNull(),
+  titleSi: text('title_si').notNull(),
+  titleTa: text('title_ta').notNull(),
+  summaryEn: text('summary_en').notNull(),
+  summarySi: text('summary_si').notNull(),
+  summaryTa: text('summary_ta').notNull(),
+  relatedLegislationId: integer('related_legislation_id').references(
+    () => primaryLegislation.id,
+    { onDelete: 'set null' }
+  ),
+  monetaryThresholdLkr: bigint('monetary_threshold_lkr', { mode: 'number' }),
+  sourceUrl: text('source_url').notNull(),
+  dateChecked: text('date_checked').notNull(),
+});
+
+export const caseReports = pgTable('case_reports', {
+  id: serial('id').primaryKey(),
+  citation: text('citation').notNull().unique(),
+  series: text('series').notNull(), // 'NLR' | 'SLR' | 'OTHER'
+  caseName: text('case_name').notNull(),
+  court: text('court').notNull(),
+  judges: text('judges').notNull(),
+  decisionDate: text('decision_date').notNull(),
+  legalArea: text('legal_area').notNull(),
+  heldEn: text('held_en').notNull(),
+  heldSi: text('held_si').notNull(),
+  heldTa: text('held_ta').notNull(),
+  ratioEn: text('ratio_en').notNull(),
+  ratioSi: text('ratio_si').notNull(),
+  ratioTa: text('ratio_ta').notNull(),
+  factsEn: text('facts_en').notNull(),
+  factsSi: text('facts_si').notNull(),
+  factsTa: text('facts_ta').notNull(),
+  reasoningEn: text('reasoning_en').notNull(),
+  reasoningSi: text('reasoning_si').notNull(),
+  reasoningTa: text('reasoning_ta').notNull(),
+  finalOrderEn: text('final_order_en').notNull(),
+  finalOrderSi: text('final_order_si').notNull(),
+  finalOrderTa: text('final_order_ta').notNull(),
+  statutoryRefs: jsonb('statutory_refs').$type<string[]>().notNull().default([]),
+  sourceUrl: text('source_url').notNull(),
+  dateChecked: text('date_checked').notNull(),
+});
+
+export const rightsMaps = pgTable('rights_maps', {
+  id: serial('id').primaryKey(),
+  areaSlug: text('area_slug').notNull().unique(),
+  sortOrder: integer('sort_order').notNull(),
+  nameEn: text('name_en').notNull(),
+  nameSi: text('name_si').notNull(),
+  nameTa: text('name_ta').notNull(),
+  summaryEn: text('summary_en').notNull(),
+  summarySi: text('summary_si').notNull(),
+  summaryTa: text('summary_ta').notNull(),
+  authorityNameEn: text('authority_name_en').notNull(),
+  authorityNameSi: text('authority_name_si').notNull(),
+  authorityNameTa: text('authority_name_ta').notNull(),
+  authorityContact: text('authority_contact').notNull(),
+  supportsOnlinePortal: boolean('supports_online_portal').notNull().default(true),
+  authorityEmail: text('authority_email').notNull().default(''),
+  authorityPortalUrl: text('authority_portal_url').notNull().default(''),
+  deadlineRuleEn: text('deadline_rule_en').notNull(),
+  deadlineRuleSi: text('deadline_rule_si').notNull(),
+  deadlineRuleTa: text('deadline_rule_ta').notNull(),
+  primaryStatutes: jsonb('primary_statutes').$type<string[]>().notNull().default([]),
+  faqs: jsonb('faqs')
+    .$type<Array<{ qEn: string; qSi: string; qTa: string; aEn: string; aSi: string; aTa: string }>>()
+    .notNull()
+    .default([]),
+  docTemplates: jsonb('doc_templates')
+    .$type<Array<{ id: string; nameEn: string; nameSi: string; nameTa: string; templateType: string }>>()
+    .notNull()
+    .default([]),
+  dateChecked: text('date_checked').notNull(),
+});
+
+export const legalDictionary = pgTable('legal_dictionary', {
+  id: serial('id').primaryKey(),
+  termEn: text('term_en').notNull().unique(),
+  termSi: text('term_si').notNull(),
+  termTa: text('term_ta').notNull(),
+  latinRoot: text('latin_root').default(''),
+  category: text('category').notNull(),
+  definitionEn: text('definition_en').notNull(),
+  definitionSi: text('definition_si').notNull(),
+  definitionTa: text('definition_ta').notNull(),
+  exampleEn: text('example_en').notNull(),
+  exampleSi: text('example_si').notNull(),
+  exampleTa: text('example_ta').notNull(),
+  statutoryRef: text('statutory_ref').notNull(),
+});
+
+export const legalNews = pgTable('legal_news', {
+  id: serial('id').primaryKey(),
+  slug: text('slug').notNull().unique(),
+  kind: text('kind').notNull(), // 'news' | 'trending'
+  publishedDate: text('published_date').notNull(),
+  titleEn: text('title_en').notNull(),
+  titleSi: text('title_si').notNull(),
+  titleTa: text('title_ta').notNull(),
+  summaryEn: text('summary_en').notNull(),
+  summarySi: text('summary_si').notNull(),
+  summaryTa: text('summary_ta').notNull(),
+  impactEn: text('impact_en').notNull(),
+  impactSi: text('impact_si').notNull(),
+  impactTa: text('impact_ta').notNull(),
+  linkedCitation: text('linked_citation').notNull(),
+  sourceUrl: text('source_url').notNull(),
+});
+
+export const matters = pgTable('matters', {
+  id: serial('id').primaryKey(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  trackingRef: text('tracking_ref').notNull().unique(),
+  areaSlug: text('area_slug').notNull(),
+  language: text('language').notNull().default('en'),
+  title: text('title').notNull(),
+  enquiryText: text('enquiry_text').notNull(),
+  aiResponseJson: jsonb('ai_response_json').$type<Record<string, unknown>>(),
+  activeWindow: integer('active_window').notNull().default(1),
+  selectedRoute: text('selected_route').notNull().default('authority'),
+  selectedAuthority: text('selected_authority').notNull().default(''),
+  userFactsJson: jsonb('user_facts_json').$type<Record<string, string>>().notNull().default({}),
+  documentDraftText: text('document_draft_text').default(''),
+  docPackJson: jsonb('doc_pack_json')
+    .$type<Array<{ id: string; title: string; templateType: string; content: string; generatedAt: string }>>()
+    .notNull()
+    .default([]),
+  documentUnlocked: boolean('document_unlocked').notNull().default(false),
+  pathwayMode: text('pathway_mode').notNull().default('online'), // 'online' | 'offline'
+  authorityAccountJson: jsonb('authority_account_json')
+    .$type<{
+      portalUrl?: string;
+      portalUsername?: string;
+      portalRef?: string;
+      authorityEmail?: string;
+      courierMethod?: string;
+    }>()
+    .notNull()
+    .default({}),
+  milestonesJson: jsonb('milestones_json')
+    .$type<Array<{ id: string; stage: string; label: string; note: string; timestamp: string; source: string }>>()
+    .notNull()
+    .default([]),
+  gmailMessageId: text('gmail_message_id').default(''),
+  gmailThreadId: text('gmail_thread_id').default(''),
+  sentConfirmed: boolean('sent_confirmed').notNull().default(false),
+  sentChannel: text('sent_channel').default(''),
+  status: text('status').notNull().default('draft'),
+  deadlineDate: text('deadline_date').default(''),
+  outcomeNotes: text('outcome_notes').default(''),
+  appRating: integer('app_rating'),
+  appRatingFeedback: text('app_rating_feedback').default(''),
+  completedAt: timestamp('completed_at'),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const notifications = pgTable('notifications', {
+  id: serial('id').primaryKey(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  matterId: integer('matter_id').references(() => matters.id, { onDelete: 'cascade' }),
+  title: text('title').notNull(),
+  body: text('body').notNull(),
+  kind: text('kind').notNull().default('pathway_update'),
+  isRead: boolean('is_read').notNull().default(false),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const paymentTransactions = pgTable('payment_transactions', {
+  id: serial('id').primaryKey(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  matterId: integer('matter_id').references(() => matters.id, { onDelete: 'set null' }),
+  purpose: text('purpose').notNull(), // 'public_doc_attempt' | 'premium_subscription'
+  attemptNumber: integer('attempt_number').notNull().default(1),
+  amountLkr: integer('amount_lkr').notNull().default(500),
+  gatewayRef: text('gateway_ref').notNull().unique(),
+  paymentMethod: text('payment_method').notNull().default('card'), // 'card' | 'lankaqr' | 'wallet'
+  status: text('status').notNull().default('paid'), // 'pending' | 'paid' | 'refunded' | 'failed'
+  failureReason: text('failure_reason').default(''),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const wrongAnswerFlags = pgTable('wrong_answer_flags', {
+  id: serial('id').primaryKey(),
+  userUid: text('user_uid').references(() => users.uid, { onDelete: 'set null' }),
+  areaSlug: text('area_slug').notNull(),
+  queryText: text('query_text').notNull(),
+  aiResponseExcerpt: text('ai_response_excerpt').notNull(),
+  reason: text('reason').notNull(),
+  status: text('status').notNull().default('queued'),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const userUploads = pgTable('user_uploads', {
+  id: serial('id').primaryKey(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  chamberCaseId: integer('chamber_case_id'),
+  matterId: integer('matter_id'),
+  fileName: text('file_name').notNull(),
+  mimeType: text('mime_type').notNull().default('text/plain'),
+  language: text('language').notNull().default('en'),
+  extractedText: text('extracted_text').notNull(),
+  summaryJson: jsonb('summary_json').$type<Record<string, unknown>>(),
+  chunkCount: integer('chunk_count').notNull().default(0),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const ragDocumentChunks = pgTable('rag_document_chunks', {
+  id: serial('id').primaryKey(),
+  uploadId: integer('upload_id')
+    .references(() => userUploads.id, { onDelete: 'cascade' })
+    .notNull(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  chunkIndex: integer('chunk_index').notNull(),
+  content: text('content').notNull(),
+  keywords: text('keywords').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const translationJobs = pgTable('translation_jobs', {
+  id: serial('id').primaryKey(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  jobType: text('job_type').notNull(), // 'document' | 'phrase'
+  sourceLang: text('source_lang').notNull(),
+  targetLang: text('target_lang').notNull(),
+  sourceText: text('source_text').notNull(),
+  formalTranslation: text('formal_translation').notNull(),
+  plainExplanation: text('plain_explanation').default(''),
+  lockedTerms: jsonb('locked_terms')
+    .$type<Array<{ source: string; target: string; statute: string }>>()
+    .notNull()
+    .default([]),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const chamberCases = pgTable('chamber_cases', {
+  id: serial('id').primaryKey(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  caseCode: text('case_code').notNull().unique(),
+  clientName: text('client_name').notNull(),
+  opponentName: text('opponent_name').notNull(),
+  caseTitle: text('case_title').notNull(),
+  legalCategory: text('legal_category').notNull(), // 'civil' | 'criminal' | 'labour' | 'appellate' | 'family' | 'commercial_ip' | 'writ' | 'fr'
+  currentPhase: integer('current_phase').notNull().default(1),
+  currentStep: integer('current_step').notNull().default(1),
+  forumCode: text('forum_code').notNull().default('DC'),
+  proceduralTrack: text('procedural_track').notNull().default('regular_plaint'),
+  claimValueLkr: bigint('claim_value_lkr', { mode: 'number' }).notNull().default(0),
+  accrualDate: text('accrual_date').default(''),
+  prescriptionExpiryDate: text('prescription_expiry_date').default(''),
+  adrStatus: text('adr_status').notNull().default('pending_screening'),
+  sec461NoticeDate: text('sec461_notice_date').default(''),
+  sec461EarliestFilingDate: text('sec461_earliest_filing_date').default(''),
+  status: text('status').notNull().default('active'),
+  dataJson: jsonb('data_json').$type<Record<string, unknown>>().notNull().default({}),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const caseEvidence = pgTable('case_evidence', {
+  id: serial('id').primaryKey(),
+  chamberCaseId: integer('chamber_case_id')
+    .references(() => chamberCases.id, { onDelete: 'cascade' })
+    .notNull(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  markCode: text('mark_code').notNull(),
+  title: text('title').notNull(),
+  eventDate: text('event_date').notNull().default(''),
+  custodyStatus: text('custody_status').notNull().default('vault_original'),
+  eEvidenceActReady: boolean('e_evidence_act_ready').notNull().default(false),
+  translationStatus: text('translation_status').notNull().default('not_needed'),
+  notes: text('notes').default(''),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const caseWitnesses = pgTable('case_witnesses', {
+  id: serial('id').primaryKey(),
+  chamberCaseId: integer('chamber_case_id')
+    .references(() => chamberCases.id, { onDelete: 'cascade' })
+    .notNull(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  fullName: text('full_name').notNull(),
+  nic: text('nic').default(''),
+  address: text('address').default(''),
+  phone: text('phone').default(''),
+  factToProve: text('fact_to_prove').notNull(),
+  cpc121Listed: boolean('cpc_121_listed').notNull().default(true),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const statutoryClocks = pgTable('statutory_clocks', {
+  id: serial('id').primaryKey(),
+  chamberCaseId: integer('chamber_case_id')
+    .references(() => chamberCases.id, { onDelete: 'cascade' })
+    .notNull(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  clockType: text('clock_type').notNull(),
+  title: text('title').notNull(),
+  statuteRef: text('statute_ref').notNull(),
+  triggerDate: text('trigger_date').notNull(),
+  expiryDate: text('expiry_date').notNull(),
+  hrcslPausedDays: integer('hrcsl_paused_days').notNull().default(0),
+  status: text('status').notNull().default('active'),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const pleadingDrafts = pgTable('pleading_drafts', {
+  id: serial('id').primaryKey(),
+  chamberCaseId: integer('chamber_case_id')
+    .references(() => chamberCases.id, { onDelete: 'cascade' })
+    .notNull(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  sectionCode: text('section_code').notNull(),
+  forumName: text('forum_name').notNull(),
+  language: text('language').notNull().default('en'),
+  title: text('title').notNull(),
+  content: text('content').notNull(),
+  checklistState: jsonb('checklist_state').$type<Record<string, boolean>>().notNull().default({}),
+  stampDutyLkr: integer('stamp_duty_lkr').notNull().default(0),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const usersRelations = relations(users, ({ many }) => ({
+  matters: many(matters),
+  chamberCases: many(chamberCases),
+  uploads: many(userUploads),
+}));
+
+export const primaryLegislationRelations = relations(primaryLegislation, ({ many }) => ({
+  provisions: many(legislationProvisions),
+  gazettes: many(gazetteNotifications),
+}));
+
+export const chamberCasesRelations = relations(chamberCases, ({ many }) => ({
+  evidence: many(caseEvidence),
+  witnesses: many(caseWitnesses),
+  clocks: many(statutoryClocks),
+  pleadings: many(pleadingDrafts),
+}));

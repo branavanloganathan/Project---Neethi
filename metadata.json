@@ -1,0 +1,6 @@
+{
+  "name": "Neethi",
+  "description": "Trilingual Sri Lankan two-tier legal platform & Lawyers' Assistance workspace in English, Sinhala, and Tamil.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

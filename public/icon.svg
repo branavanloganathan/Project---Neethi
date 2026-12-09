@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="64" fill="#000000"/>
+  <path d="M256 96v212M196 308h120M176 332h160v16H176z" stroke="#FFFFFF" stroke-width="18" stroke-linecap="round"/>
+  <path d="M136 152c44 0 80-24 120-24s76 24 120 24" stroke="#FFFFFF" stroke-width="16" stroke-linecap="round"/>
+  <path d="M136 152l-44 96h88l-44-96zM376 152l-44 96h88l-44-96z" stroke="#FFFFFF" stroke-width="12" stroke-linejoin="round"/>
+  <path d="M88 248c0 24 22 40 48 40s48-16 48-40H88zM328 248c0 24 22 40 48 40s48-16 48-40h-96z" fill="#FFFFFF"/>
+  <text x="256" y="426" text-anchor="middle" fill="#FFFFFF" font-family="Arial, Helvetica, sans-serif" font-weight="800" font-size="76" letter-spacing="8">NEETHI</text>
+</svg>
