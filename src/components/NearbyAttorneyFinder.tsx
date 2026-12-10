@@ -73,7 +73,7 @@ export const NearbyAttorneyFinder: React.FC<NearbyAttorneyFinderProps> = ({ lang
         setLocationLabel(`${next.lat.toFixed(3)}, ${next.lng.toFixed(3)}`);
       },
       () => {
-        setLocationLabel('GPS permission unavailable — showing Hulftsdorp & District Hubs');
+        setLocationLabel('GPS permission unavailable - showing Hulftsdorp & District Hubs');
       },
       { enableHighAccuracy: false, timeout: 6000 }
     );

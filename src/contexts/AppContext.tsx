@@ -13,11 +13,21 @@ export interface UserProfile {
   uid: string;
   email: string;
   displayName: string;
+  firstName: string;
+  lastName: string;
+  contactPhone: string;
+  contactAddress: string;
+  authProvider: 'neethi' | 'google' | string;
+  loginCount: number;
+  lastLoginAt: string | null;
   role: string;
   subscriptionTier: 'public' | 'premium';
+  premiumPlan: string;
+  activeAddonsJson: string[];
   preferredLang: Lang;
   dailyTokensUsed: number;
-  dailyTokenLimit: number;
+  dailyTokenLimit: number | null;
+  unlimitedQueries?: boolean;
   pdpaConsentAt: string | null;
   recentPayments: Array<{
     id: number;
@@ -44,12 +54,27 @@ export interface AppNotification {
   createdAt: string;
 }
 
+export interface NeethiRegisterInput {
+  firstName: string;
+  lastName: string;
+  email: string;
+  contactPhone: string;
+  contactAddress: string;
+  password: string;
+  confirmPassword: string;
+  preferredLang: Lang;
+  consentGranted: boolean;
+}
+
 interface AppContextValue {
   lang: Lang;
   setLang: (l: Lang) => void;
   theme: 'light' | 'dark';
   toggleTheme: () => void;
   user: User | null;
+  isAuthenticated: boolean;
+  isFirstSignIn: boolean;
+  setIsFirstSignIn: (v: boolean) => void;
   authLoading: boolean;
   authError: string | null;
   clearAuthError: () => void;
@@ -62,6 +87,8 @@ interface AppContextValue {
   refreshNotifications: () => Promise<void>;
   markNotificationRead: (id: number) => Promise<void>;
   markAllNotificationsRead: () => Promise<void>;
+  registerWithNeethi: (input: NeethiRegisterInput) => Promise<UserProfile>;
+  loginWithNeethi: (email: string, password: string) => Promise<UserProfile>;
   signInWithGoogle: () => Promise<User | null>;
   signOut: () => Promise<void>;
   refreshProfile: () => Promise<void>;
@@ -74,7 +101,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [lang, setLangState] = useState<Lang>('en');
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [user, setUser] = useState<User | null>(null);
-  const [idToken, setIdToken] = useState<string | null>(null);
+  const [firebaseToken, setFirebaseToken] = useState<string | null>(null);
+  const [neethiToken, setNeethiToken] = useState<string | null>(null);
+  const [isFirstSignIn, setIsFirstSignIn] = useState(false);
   const [gmailAccessToken, setGmailAccessToken] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -90,10 +119,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [theme]);
 
-  const fetchNotificationsWithToken = useCallback(async (token: string) => {
+  const fetchNotificationsWithAuth = useCallback(async (token?: string | null) => {
     try {
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
       const res = await fetch('/api/notifications', {
-        headers: { Authorization: `Bearer ${token}` },
+        headers,
+        credentials: 'include',
       });
       if (res.ok) {
         const list = (await res.json()) as AppNotification[];
@@ -104,11 +136,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
-  const fetchProfileWithToken = useCallback(
-    async (token: string) => {
+  const fetchProfileWithAuth = useCallback(
+    async (token?: string | null) => {
       try {
+        const headers: Record<string, string> = {};
+        if (token) headers.Authorization = `Bearer ${token}`;
         const res = await fetch('/api/me', {
-          headers: { Authorization: `Bearer ${token}` },
+          headers,
+          credentials: 'include',
         });
         if (res.ok) {
           const data = (await res.json()) as UserProfile;
@@ -116,89 +151,191 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (data.preferredLang && ['en', 'si', 'ta'].includes(data.preferredLang)) {
             setLangState(data.preferredLang);
           }
-          await fetchNotificationsWithToken(token);
+          await fetchNotificationsWithAuth(token);
+          return data;
         } else {
           const errData = await res.json().catch(() => ({}));
           setAuthError((errData as { error?: string }).error || 'Unable to verify account profile.');
+          return null;
         }
       } catch (err) {
         console.error('Failed to sync profile:', err);
         setAuthError('Unable to reach server to synchronize account profile.');
+        return null;
       }
     },
-    [fetchNotificationsWithToken]
+    [fetchNotificationsWithAuth]
   );
 
+  // Listen to Firebase Auth AND restore cookie-backed Neethi session on reload/reopen
   useEffect(() => {
+    let active = true;
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      if (!active) return;
       setUser(fbUser);
       if (fbUser) {
         try {
           const token = await fbUser.getIdToken();
-          setIdToken(token);
-          await fetchProfileWithToken(token);
+          setFirebaseToken(token);
+          setNeethiToken(null);
+          const loaded = await fetchProfileWithAuth(token);
+          if (loaded) {
+            setIsFirstSignIn(false);
+          }
         } catch (err) {
           console.error('Token sync failed:', err);
+        } finally {
+          if (active) setAuthLoading(false);
         }
       } else {
-        setIdToken(null);
-        setProfile(null);
-        setGmailAccessToken(null);
-        setNotifications([]);
+        setFirebaseToken(null);
+        try {
+          const res = await fetch('/api/auth/session', { credentials: 'include' });
+          const session = (await res.json().catch(() => ({ authenticated: false }))) as {
+            authenticated: boolean;
+            user?: UserProfile | null;
+          };
+          if (active && session.authenticated && session.user) {
+            await fetchProfileWithAuth(null);
+            setIsFirstSignIn(false);
+          } else if (active) {
+            setProfile(null);
+            setNotifications([]);
+          }
+        } catch {
+          if (active) {
+            setProfile(null);
+            setNotifications([]);
+          }
+        } finally {
+          if (active) setAuthLoading(false);
+        }
       }
-      setAuthLoading(false);
     });
-    return () => unsub();
-  }, [fetchProfileWithToken]);
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [fetchProfileWithAuth]);
 
   const apiFetch = useCallback(
     async <T = unknown>(url: string, init: RequestInit = {}): Promise<T> => {
       const activeUser = auth.currentUser;
-      const freshToken = activeUser ? await activeUser.getIdToken() : idToken;
+      const bearer = activeUser ? await activeUser.getIdToken() : neethiToken || firebaseToken;
       const headers = new Headers(init.headers);
       if (!headers.has('Content-Type') && init.body) {
         headers.set('Content-Type', 'application/json');
       }
-      if (freshToken) {
-        headers.set('Authorization', `Bearer ${freshToken}`);
+      headers.set('X-Requested-With', 'NeethiClient');
+      if (bearer) {
+        headers.set('Authorization', `Bearer ${bearer}`);
       }
       if (gmailAccessToken && !headers.has('x-gmail-token')) {
         headers.set('x-gmail-token', gmailAccessToken);
       }
 
-      const res = await fetch(url, { ...init, headers });
+      const res = await fetch(url, { ...init, headers, credentials: 'include' });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
       }
       return data as T;
     },
-    [idToken, gmailAccessToken]
+    [firebaseToken, neethiToken, gmailAccessToken]
   );
+
+  const isAuthenticated = Boolean(user || (profile && profile.uid));
 
   const setLang = useCallback(
     (newLang: Lang) => {
       setLangState(newLang);
-      if (auth.currentUser) {
+      if (auth.currentUser || profile) {
         apiFetch('/api/me', {
           method: 'PATCH',
           body: JSON.stringify({ preferredLang: newLang }),
         }).catch(() => {});
       }
     },
-    [apiFetch]
+    [apiFetch, profile]
   );
 
   const toggleTheme = () => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
   const clearAuthError = () => setAuthError(null);
+
+  const registerWithNeethi = async (input: NeethiRegisterInput): Promise<UserProfile> => {
+    setAuthError(null);
+    const res = await fetch('/api/auth/register', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'NeethiClient',
+      },
+      credentials: 'include',
+      body: JSON.stringify(input),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      token?: string;
+      user?: UserProfile;
+      isFirstSignIn?: boolean;
+      error?: string;
+    };
+    if (!res.ok || !data.user || !data.token) {
+      throw new Error(data.error || 'Failed to create Neethi account.');
+    }
+    setNeethiToken(data.token);
+    setIsFirstSignIn(true);
+    setLangState(data.user.preferredLang || input.preferredLang);
+    await fetchProfileWithAuth(data.token);
+    return data.user;
+  };
+
+  const loginWithNeethi = async (email: string, password: string): Promise<UserProfile> => {
+    setAuthError(null);
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'NeethiClient',
+      },
+      credentials: 'include',
+      body: JSON.stringify({ email, password }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      token?: string;
+      user?: UserProfile;
+      isFirstSignIn?: boolean;
+      error?: string;
+    };
+    if (!res.ok || !data.user || !data.token) {
+      throw new Error(data.error || 'Invalid email or password.');
+    }
+    setNeethiToken(data.token);
+    setIsFirstSignIn(false);
+    await fetchProfileWithAuth(data.token);
+    return data.user;
+  };
 
   const signInWithGoogle = async (): Promise<User | null> => {
     setAuthError(null);
     try {
       const cred = await signInWithPopup(auth, googleAuthProvider);
       const token = await cred.user.getIdToken();
-      setIdToken(token);
-      await fetchProfileWithToken(token);
+      setFirebaseToken(token);
+      setNeethiToken(null);
+      const loaded = await fetchProfileWithAuth(token);
+      if (loaded && loaded.pdpaConsentAt) {
+        await fetch('/api/auth/record-visit', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'X-Requested-With': 'NeethiClient',
+          },
+          credentials: 'include',
+        }).catch(() => {});
+        setIsFirstSignIn(false);
+      } else {
+        setIsFirstSignIn(true);
+      }
       return cred.user;
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code || '';
@@ -215,7 +352,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const connectGmailAccess = async (): Promise<string | null> => {
     setAuthError(null);
     try {
-      const provider = createGmailAuthProvider(auth.currentUser?.email);
+      const provider = createGmailAuthProvider(auth.currentUser?.email || profile?.email);
       const result = await signInWithPopup(auth, provider);
       const credential = GoogleAuthProvider.credentialFromResult(result);
       const accessToken = credential?.accessToken || null;
@@ -225,7 +362,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       setGmailAccessToken(accessToken);
       const fbToken = await result.user.getIdToken();
-      setIdToken(fbToken);
+      setFirebaseToken(fbToken);
       return accessToken;
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code || '';
@@ -242,10 +379,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       setGmailAccessToken(null);
       setNotifications([]);
-      await fbSignOut(auth);
-      setUser(null);
-      setIdToken(null);
+      setNeethiToken(null);
+      setFirebaseToken(null);
       setProfile(null);
+      setIsFirstSignIn(false);
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { 'X-Requested-With': 'NeethiClient' },
+        credentials: 'include',
+      }).catch(() => {});
+      if (auth.currentUser) {
+        await fbSignOut(auth);
+      }
+      setUser(null);
     } catch (err: unknown) {
       setAuthError(err instanceof Error ? err.message : 'Sign-out failed.');
     }
@@ -254,17 +400,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const refreshProfile = useCallback(async () => {
     if (auth.currentUser) {
       const token = await auth.currentUser.getIdToken(true);
-      setIdToken(token);
-      await fetchProfileWithToken(token);
+      setFirebaseToken(token);
+      await fetchProfileWithAuth(token);
+    } else if (neethiToken || profile) {
+      await fetchProfileWithAuth(neethiToken);
     }
-  }, [fetchProfileWithToken]);
+  }, [fetchProfileWithAuth, neethiToken, profile]);
 
   const refreshNotifications = useCallback(async () => {
     if (auth.currentUser) {
       const token = await auth.currentUser.getIdToken();
-      await fetchNotificationsWithToken(token);
+      await fetchNotificationsWithAuth(token);
+    } else if (neethiToken || profile) {
+      await fetchNotificationsWithAuth(neethiToken);
     }
-  }, [fetchNotificationsWithToken]);
+  }, [fetchNotificationsWithAuth, neethiToken, profile]);
 
   const markNotificationRead = useCallback(
     async (id: number) => {
@@ -289,6 +439,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         theme,
         toggleTheme,
         user,
+        isAuthenticated,
+        isFirstSignIn,
+        setIsFirstSignIn,
         authLoading,
         authError,
         clearAuthError,
@@ -301,6 +454,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         refreshNotifications,
         markNotificationRead,
         markAllNotificationsRead,
+        registerWithNeethi,
+        loginWithNeethi,
         signInWithGoogle,
         signOut,
         refreshProfile,

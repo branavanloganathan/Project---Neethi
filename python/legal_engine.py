@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Neethi — Python 3.11 Deterministic Sri Lankan Legal & RAG Helper Engine.
+Neethi - Python 3.11 Deterministic Sri Lankan Legal & RAG Helper Engine.
 Reads a single JSON payload from stdin and writes structured JSON to stdout.
 Uses Python standard library only so it runs cleanly in minimal runtimes.
 """
@@ -120,7 +120,7 @@ def compute_jurisdiction_engine(payload: dict) -> dict:
 
     forum_code = "DC"
     forum_name = "District Court"
-    track = "Regular Procedure (Plaint — CPC Part I)"
+    track = "Regular Procedure (Plaint - CPC Part I)"
     warnings = []
     mandatory_checks = []
 
@@ -159,7 +159,7 @@ def compute_jurisdiction_engine(payload: dict) -> dict:
             warnings.append("Ordinary District Court lacks jurisdiction over Muslim matrimonial causes.")
         else:
             forum_code = "DC"
-            forum_name = "District Court / Family Court (CPC Ch. XLII) — MC for Maintenance/PDVA"
+            forum_name = "District Court / Family Court (CPC Ch. XLII) - MC for Maintenance/PDVA"
             track = "Matrimonial Plaint (General / Kandyan / Thesawalamai) + Pendente Lite (s.614)"
             mandatory_checks.append("Attach Marriage & Child Birth Certificates; screen PDVA No. 34/2005 IPO in MC.")
     elif category == "commercial_ip" or is_ip_or_company:
@@ -188,11 +188,11 @@ def compute_jurisdiction_engine(payload: dict) -> dict:
         elif is_liquid_claim:
             forum_code = "DC"
             forum_name = "District Court (Summary Liquid Procedure)"
-            track = "Chapter LIII CPC (ss. 703–711) — Original Liquid Instrument within 1 Year"
+            track = "Chapter LIII CPC (ss. 703-711) - Original Liquid Instrument within 1 Year"
         else:
             forum_code = "DC"
             forum_name = "District Court (Unlimited Civil & Exclusive Land/Partition/Testamentary)"
-            track = "Regular Procedure (Plaint Form 1 — CPC Part I)"
+            track = "Regular Procedure (Plaint Form 1 - CPC Part I)"
             if 2000000 < claim_lkr <= 2350000:
                 warnings.append("Tactical Option: Abandon excess over LKR 2,000,000 to access fast-track Small Claims Court.")
 

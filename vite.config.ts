@@ -12,10 +12,10 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'assets/aistudio/Logo_34ee5143.jpg'],
+        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'assets/aistudio/Logo-square_c1450035.png'],
         manifest: {
           id: '/',
-          name: 'Neethi — Sri Lankan Legal Platform',
+          name: 'Neethi - Sri Lankan Legal Platform',
           short_name: 'Neethi',
           description:
             'Trilingual Sri Lankan two-tier legal platform & Lawyers Assistance workspace in English, Sinhala, and Tamil.',

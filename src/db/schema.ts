@@ -15,8 +15,18 @@ export const users = pgTable('users', {
   uid: text('uid').notNull().unique(),
   email: text('email').notNull(),
   displayName: text('display_name').default(''),
+  firstName: text('first_name').default(''),
+  lastName: text('last_name').default(''),
+  contactPhone: text('contact_phone').default(''),
+  contactAddress: text('contact_address').default(''),
+  passwordHash: text('password_hash').default(''),
+  authProvider: text('auth_provider').notNull().default('google'), // 'neethi' | 'google'
+  loginCount: integer('login_count').notNull().default(1),
+  lastLoginAt: timestamp('last_login_at').defaultNow(),
   role: text('role').notNull().default('citizen'), // 'citizen' | 'lawyer'
   subscriptionTier: text('subscription_tier').notNull().default('public'), // 'public' | 'premium'
+  premiumPlan: text('premium_plan').default(''), // 'monthly' | 'half_year' | 'annual' | ''
+  activeAddonsJson: jsonb('active_addons_json').$type<string[]>().notNull().default([]),
   preferredLang: text('preferred_lang').notNull().default('en'), // 'en' | 'si' | 'ta'
   dailyTokensUsed: integer('daily_tokens_used').notNull().default(0),
   lastTokenReset: text('last_token_reset').notNull().default(''),
@@ -422,10 +432,25 @@ export const pleadingDrafts = pgTable('pleading_drafts', {
   createdAt: timestamp('created_at').defaultNow(),
 });
 
+export const proDeskSessions = pgTable('pro_desk_sessions', {
+  id: serial('id').primaryKey(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  deskType: text('desk_type').notNull(), // 'practice_sim' | 'corporate' | 'banking' | 'adr' | 'student_ai'
+  subSector: text('sub_sector').default(''),
+  language: text('language').notNull().default('en'),
+  title: text('title').notNull(),
+  promptText: text('prompt_text').notNull(),
+  responseText: text('response_text').notNull(),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
 export const usersRelations = relations(users, ({ many }) => ({
   matters: many(matters),
   chamberCases: many(chamberCases),
   uploads: many(userUploads),
+  proDeskSessions: many(proDeskSessions),
 }));
 
 export const primaryLegislationRelations = relations(primaryLegislation, ({ many }) => ({

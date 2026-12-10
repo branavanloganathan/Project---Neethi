@@ -27,8 +27,13 @@ import {
   Unlock,
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
+import { useLiveDateTime } from '../lib/datetime';
 import { UI_TEXT, type Lang } from '../lib/i18n';
-import { downloadCaseSummaryPdf, downloadComplaintPackPdf, downloadTrilingualPdf } from '../lib/pdf';
+import {
+  downloadCaseSummaryPdf,
+  downloadComplaintPackPdf,
+  downloadOfficialDocumentPdf,
+} from '../lib/pdf';
 import { NearbyAttorneyFinder } from './NearbyAttorneyFinder';
 
 export interface RightsMapItem {
@@ -147,9 +152,20 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
   resumeMatter = null,
   onClearResumeMatter,
 }) => {
-  const { lang, user, profile, gmailAccessToken, connectGmailAccess, apiFetch, refreshProfile, refreshNotifications } =
-    useApp();
+  const {
+    lang,
+    user,
+    isAuthenticated,
+    isFirstSignIn,
+    profile,
+    gmailAccessToken,
+    connectGmailAccess,
+    apiFetch,
+    refreshProfile,
+    refreshNotifications,
+  } = useApp();
   const t = UI_TEXT[lang];
+  const liveClock = useLiveDateTime(lang);
 
   const [rightsMaps, setRightsMaps] = useState<RightsMapItem[]>([]);
   const [matters, setMatters] = useState<MatterRecord[]>([]);
@@ -158,7 +174,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
   const [currentWindow, setCurrentWindow] = useState<number>(1);
   const [activeMatter, setActiveMatter] = useState<MatterRecord | null>(null);
 
-  // Window 2 — Ask
+  // Window 2 - Ask
   const [queryText, setQueryText] = useState('');
   const [asking, setAsking] = useState(false);
   const [askError, setAskError] = useState<string | null>(null);
@@ -169,12 +185,12 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
   const [listening, setListening] = useState(false);
   const recognitionRef = useRef<{ stop?: () => void } | null>(null);
 
-  // Window 3 — Flag Wrong Answer
+  // Window 3 - Flag Wrong Answer
   const [flagOpen, setFlagOpen] = useState(false);
   const [flagReason, setFlagReason] = useState('');
   const [flagSaved, setFlagSaved] = useState(false);
 
-  // Window 5 — Complaint Form Facts & LKR 500 Unlock
+  // Window 5 - Complaint Form Facts & LKR 500 Unlock
   const [facts, setFacts] = useState({
     complainantName: '',
     complainantAddress: '',
@@ -191,7 +207,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
   const [docPack, setDocPack] = useState<DocPackEntry[]>([]);
   const [selectedDocIdx, setSelectedDocIdx] = useState(0);
 
-  // Window 6 — Online & Offline Pathway
+  // Window 6 - Online & Offline Pathway
   const [portalUsername, setPortalUsername] = useState('');
   const [portalRef, setPortalRef] = useState('');
   const [authorityEmailInput, setAuthorityEmailInput] = useState('');
@@ -202,14 +218,14 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
   const [dispatchBusy, setDispatchBusy] = useState(false);
   const [pathwayFeedback, setPathwayFeedback] = useState<string | null>(null);
 
-  // Window 7 — Track & Follow-up
+  // Window 7 - Track & Follow-up
   const [milestoneLabel, setMilestoneLabel] = useState('Marked Received by Authority');
   const [milestoneStage, setMilestoneStage] = useState('received');
   const [milestoneNote, setMilestoneNote] = useState('');
   const [trackingBusy, setTrackingBusy] = useState(false);
   const [gmailSyncInfo, setGmailSyncInfo] = useState<string | null>(null);
 
-  // Window 8 — Completion & Mandatory Rating
+  // Window 8 - Completion & Mandatory Rating
   const [rating, setRating] = useState<number>(0);
   const [ratingFeedback, setRatingFeedback] = useState('');
   const [outcomeNotes, setOutcomeNotes] = useState('');
@@ -233,7 +249,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
       if (cached) setRightsMaps(JSON.parse(cached) as RightsMapItem[]);
     }
 
-    if (user) {
+    if (isAuthenticated) {
       try {
         const rows = await apiFetch<MatterRecord[]>('/api/matters');
         setMatters(rows);
@@ -241,17 +257,21 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
         // ignore transient error
       }
     }
-  }, [user, apiFetch]);
+  }, [isAuthenticated, apiFetch]);
 
   useEffect(() => {
     loadCorpusAndMatters();
   }, [loadCorpusAndMatters]);
 
   useEffect(() => {
-    if (profile?.displayName && !facts.complainantName) {
-      setFacts((prev) => ({ ...prev, complainantName: profile.displayName }));
+    if (profile?.displayName || profile?.contactAddress) {
+      setFacts((prev) => ({
+        ...prev,
+        complainantName: prev.complainantName || profile?.displayName || '',
+        complainantAddress: prev.complainantAddress || profile?.contactAddress || '',
+      }));
     }
-  }, [profile?.displayName, facts.complainantName]);
+  }, [profile?.displayName, profile?.contactAddress]);
 
   useEffect(() => {
     if (activeSubTab === 'track' && matters.length > 0 && currentWindow === 1) {
@@ -450,7 +470,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
       }));
 
       // Automatically persist or update complaint matter at Window 3
-      if (user) {
+      if (isAuthenticated) {
         if (!activeMatter) {
           const created = await apiFetch<MatterRecord>('/api/matters', {
             method: 'POST',
@@ -782,8 +802,30 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
 
   const activeDoc = docPack[selectedDocIdx] || docPack[0];
 
+  const firstName =
+    profile?.firstName?.trim() || profile?.displayName?.trim().split(/\s+/)[0] || 'Citizen';
+  const greetingText = isFirstSignIn ? `Welcome ${firstName}!` : `Welcome Back ${firstName}!`;
+
   return (
     <main className="mx-auto max-w-[1280px] px-4 py-6 pb-24 md:px-6 space-y-6">
+      {currentWindow === 1 && (
+        <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-950 text-white px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg sm:text-xl font-bold tracking-tight">{greetingText}</h2>
+            <p className="text-xs text-zinc-300 mt-0.5">
+              {lang === 'si'
+                ? 'ශ්‍රී ලංකා මහජන නීති සහාය - අසීමිත නොමිලේ විමසුම් සහ නිල පැමිණිලි ලේඛන.'
+                : lang === 'ta'
+                  ? 'இலங்கை பொது சட்ட உதவி - வரம்பற்ற இலவச கேள்விகள் மற்றும் அதிகாரப்பூர்வ ஆவணங்கள்.'
+                  : 'Public Tier legal assistance - unlimited free legal inquiries and formal complaint preparation.'}
+            </p>
+          </div>
+          <div className="text-[11px] font-mono text-zinc-300 border border-zinc-800 rounded-lg px-3 py-1.5">
+            {liveClock.fullStamp}
+          </div>
+        </section>
+      )}
+
       {/* Top Context Bar + 8-Window Stepper */}
       <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -791,7 +833,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
             <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500">
               <span className="font-semibold text-zinc-950 dark:text-white">{t.navPublic}</span>
               <span>·</span>
-              <span>{t.tokensRemaining}: {profile ? `${Math.max(0, 20 - profile.dailyTokensUsed)} / 20` : '20 / 20'}</span>
+              <span>{t.tokensRemaining}</span>
               {activeMatter && (
                 <>
                   <span>·</span>
@@ -1011,7 +1053,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
             <div className="pt-4 border-t border-zinc-200 dark:border-zinc-800 space-y-3">
               <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500 flex items-center gap-1.5">
                 <HelpCircle className="h-3.5 w-3.5" />
-                <span>Common Verified Questions — {areaTitle}</span>
+                <span>Common Verified Questions - {areaTitle}</span>
               </h3>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {activeArea.faqs.map((faq, i) => {
@@ -1053,7 +1095,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                 onClick={() => setCurrentWindow(2)}
                 className="rounded-lg bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-semibold text-white dark:text-zinc-950"
               >
-                Go to Step 2 — Ask
+                Go to Step 2 - Ask
               </button>
             </div>
           ) : (
@@ -1077,7 +1119,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
 
               {flagSaved && (
                 <div className="rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3.5 py-2 text-xs">
-                  Thank you — inaccuracy report recorded for legal corpus review.
+                  Thank you - inaccuracy report recorded for legal corpus review.
                 </div>
               )}
 
@@ -1326,7 +1368,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                   )}
                   <span>
                     {activeMatter?.documentUnlocked
-                      ? 'This Complaint is Unlocked — All Documents Covered'
+                      ? 'This Complaint is Unlocked - All Documents Covered'
                       : 'LKR 500 Fixed Charge (Unlocks All Documents for This Complaint)'}
                   </span>
                 </div>
@@ -1383,7 +1425,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                     type="button"
                     onClick={() =>
                       downloadComplaintPackPdf({
-                        trackingRef: activeMatter?.trackingRef || 'NEETHI-PACK',
+                        trackingRef: activeMatter?.trackingRef || 'LEGAL-PACK',
                         areaName: areaTitle,
                         docs: docPack,
                       })
@@ -1432,11 +1474,12 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                         <button
                           type="button"
                           onClick={() =>
-                            downloadTrilingualPdf({
-                              fileName: `${activeMatter?.trackingRef || 'neethi'}-${activeDoc.id}.pdf`,
-                              title: activeDoc.title,
-                              subtitle: `${areaTitle} · ${activeMatter?.trackingRef || ''}`,
-                              sections: [{ heading: activeDoc.title, body: activeDoc.content }],
+                            downloadOfficialDocumentPdf({
+                              fileName: `${activeMatter?.trackingRef || 'complaint'}-${activeDoc.id}.pdf`,
+                              heading: activeDoc.title,
+                              subHeading: `${areaTitle} - Ref: ${activeMatter?.trackingRef || 'FORMAL SUBMISSION'}`,
+                              refCode: activeMatter?.trackingRef || 'FORMAL SUBMISSION',
+                              content: activeDoc.content,
                             })
                           }
                           className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
@@ -1621,7 +1664,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                         <span>Reply-To Courier</span>
                       </div>
                       <p className="text-[11px] text-zinc-500 mt-1">
-                        Logs complaint packet with Reply-To {user?.email || 'your email'}.
+                        Logs complaint packet with Reply-To {profile?.email || user?.email || 'your email'}.
                       </p>
                     </button>
                   </div>
@@ -1959,10 +2002,10 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
             <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-5 space-y-3">
               <div className="flex items-center gap-2 text-sm font-bold text-zinc-950 dark:text-white">
                 <CheckCircle2 className="h-5 w-5" />
-                <span>Complaint Closed · Neethi App Rating: {activeMatter.appRating}/5 Stars</span>
+                <span>Complaint Closed · App Rating: {activeMatter.appRating}/5 Stars</span>
               </div>
               <p className="text-xs text-zinc-600 dark:text-zinc-400">
-                Thank you for rating Neethi. Your full Case Summary and Document Pack remain archived in History & Downloads.
+                Thank you for rating. Your full Case Summary and Document Pack remain archived in History & Downloads.
               </p>
               <button
                 type="button"

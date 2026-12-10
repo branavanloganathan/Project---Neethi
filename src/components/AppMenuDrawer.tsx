@@ -1,14 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import {
   Bell,
+  Briefcase,
   Check,
+  Clock,
   Coins,
   Download,
   Flag,
   FolderClock,
   HelpCircle,
   Info,
-  Lock,
   LogOut,
   Mail,
   Moon,
@@ -20,8 +21,9 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
+import { useLiveDateTime } from '../lib/datetime';
 import { UI_TEXT, type Lang } from '../lib/i18n';
-import { downloadComplaintPackPdf, downloadTrilingualPdf } from '../lib/pdf';
+import { downloadComplaintPackPdf, downloadOfficialDocumentPdf } from '../lib/pdf';
 import type { MatterRecord } from './PublicWorkspace';
 
 export type MenuTab =
@@ -40,6 +42,7 @@ interface AppMenuDrawerProps {
   initialTab?: MenuTab;
   onClose: () => void;
   onResumeMatter: (matter: MatterRecord) => void;
+  onNavigateProSection?: (sectionKey: string) => void;
 }
 
 export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
@@ -47,13 +50,14 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
   initialTab = 'general',
   onClose,
   onResumeMatter,
+  onNavigateProSection,
 }) => {
   const {
     lang,
     setLang,
     theme,
     toggleTheme,
-    user,
+    isAuthenticated,
     profile,
     gmailAccessToken,
     connectGmailAccess,
@@ -66,10 +70,14 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
     signOut,
   } = useApp();
   const t = UI_TEXT[lang];
+  const liveClock = useLiveDateTime(lang);
 
   const [tab, setTab] = useState<MenuTab>(initialTab);
   const [matters, setMatters] = useState<MatterRecord[]>([]);
-  const [displayName, setDisplayName] = useState('');
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
+  const [contactPhone, setContactPhone] = useState('');
+  const [contactAddress, setContactAddress] = useState('');
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
   const [confirmErase, setConfirmErase] = useState(false);
   const [helpQuery, setHelpQuery] = useState('');
@@ -81,16 +89,21 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
   }, [initialTab, open]);
 
   useEffect(() => {
-    if (profile?.displayName) setDisplayName(profile.displayName);
-  }, [profile?.displayName]);
+    if (profile) {
+      setFirstName(profile.firstName || profile.displayName || '');
+      setLastName(profile.lastName || '');
+      setContactPhone(profile.contactPhone || '');
+      setContactAddress(profile.contactAddress || '');
+    }
+  }, [profile]);
 
   useEffect(() => {
-    if (open && user && (tab === 'history' || tab === 'downloads')) {
+    if (open && isAuthenticated && (tab === 'history' || tab === 'downloads')) {
       apiFetch<MatterRecord[]>('/api/matters')
         .then((rows) => setMatters(rows))
         .catch(() => {});
     }
-  }, [open, user, tab, apiFetch]);
+  }, [open, isAuthenticated, tab, apiFetch]);
 
   if (!open) return null;
 
@@ -100,10 +113,17 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
     try {
       await apiFetch('/api/me', {
         method: 'PATCH',
-        body: JSON.stringify({ displayName: displayName.trim(), preferredLang: lang }),
+        body: JSON.stringify({
+          firstName: firstName.trim(),
+          lastName: lastName.trim(),
+          displayName: `${firstName.trim()} ${lastName.trim()}`.trim(),
+          contactPhone: contactPhone.trim(),
+          contactAddress: contactAddress.trim(),
+          preferredLang: lang,
+        }),
       });
       await refreshProfile();
-      setSaveMsg('Profile updated.');
+      setSaveMsg('Profile updated successfully.');
     } catch (err: unknown) {
       setSaveMsg(err instanceof Error ? err.message : 'Update failed.');
     }
@@ -116,7 +136,7 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `neethi-pdpa-export-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `pdpa-data-export-${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
       URL.revokeObjectURL(url);
     } catch {
@@ -169,13 +189,13 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
     { id: 'about', label: t.menuAbout, icon: <Info className="h-4 w-4" /> },
   ];
 
-  const disabledPremiumItems = [
-    'Practice Your Case',
-    'Corporate Desk',
-    'Banking Desk',
-    'ADR Desk',
-    'Legal Study Desk & Student Library',
-    'Paid Add-On Plugins (5 Tools)',
+  const activePremiumItems = [
+    { key: 'practice', label: '1. Practice Your Case' },
+    { key: 'corporate', label: '2. Corporate Desk' },
+    { key: 'banking', label: '3. Banking Desk' },
+    { key: 'adr', label: '4. ADR Desk' },
+    { key: 'study', label: '5. Legal Study Desk & Library' },
+    { key: 'plugins', label: 'Paid Add-On Plugins (5 Tools)' },
   ];
 
   return (
@@ -183,9 +203,13 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
       <div className="relative flex h-full w-full max-w-2xl flex-col bg-white dark:bg-zinc-950 text-zinc-950 dark:text-zinc-100 border-l border-zinc-200 dark:border-zinc-800 shadow-2xl">
         {/* Top bar */}
         <div className="flex items-center justify-between border-b border-zinc-200 dark:border-zinc-800 px-5 py-4">
-          <div>
+          <div className="min-w-0">
             <h2 className="text-base font-bold">{t.menuTitle}</h2>
-            <p className="text-xs text-zinc-500">{user?.email || 'Public Citizen Session'}</p>
+            <p className="text-xs text-zinc-500 truncate">{profile?.email || 'Authenticated Session'}</p>
+            <div className="mt-1 inline-flex items-center gap-1.5 text-[11px] font-mono text-zinc-500">
+              <Clock className="h-3 w-3" />
+              <span>{liveClock.fullStamp}</span>
+            </div>
           </div>
           <button
             type="button"
@@ -233,27 +257,32 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
               <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-zinc-500">
                 {t.menuPremiumSection}
               </div>
-              {disabledPremiumItems.map((label) => (
+              {activePremiumItems.map((item) => (
                 <button
-                  key={label}
+                  key={item.key}
                   type="button"
-                  disabled
-                  title={t.menuDisabledBadge}
-                  className="w-full flex items-center justify-between rounded-lg px-3 py-2 text-[11px] font-medium text-zinc-400 dark:text-zinc-600 opacity-60 cursor-not-allowed text-left"
+                  onClick={() => {
+                    onNavigateProSection?.(item.key);
+                    onClose();
+                  }}
+                  className="w-full flex items-center justify-between rounded-lg px-3 py-2 text-[11px] font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-900 text-left"
                 >
                   <span className="flex items-center gap-2 truncate">
-                    <Lock className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate">{label}</span>
+                    <Briefcase className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{item.label}</span>
                   </span>
                 </button>
               ))}
             </div>
 
-            {user && (
+            {isAuthenticated && (
               <div className="border-t border-zinc-200 dark:border-zinc-800 pt-3">
                 <button
                   type="button"
-                  onClick={signOut}
+                  onClick={async () => {
+                    await signOut();
+                    onClose();
+                  }}
                   className="w-full flex items-center gap-2 rounded-lg border border-zinc-200 dark:border-zinc-800 px-3 py-2 text-xs font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-900"
                 >
                   <LogOut className="h-4 w-4" />
@@ -315,16 +344,53 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
               <form onSubmit={handleSaveProfile} className="space-y-4">
                 <h3 className="text-sm font-bold">{t.menuProfile}</h3>
                 <div className="space-y-3 rounded-xl border border-zinc-200 dark:border-zinc-800 p-4">
-                  <div>
-                    <div className="text-[11px] text-zinc-500">Email</div>
-                    <div className="text-xs font-semibold">{profile?.email || user?.email}</div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <div className="text-[11px] text-zinc-500">Email</div>
+                      <div className="text-xs font-semibold truncate">{profile?.email}</div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-zinc-500">Account Provider</div>
+                      <div className="text-xs font-semibold uppercase">
+                        {profile?.authProvider === 'neethi' ? 'Neethi Account' : 'Google Account'}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold mb-1">{t.firstNameLabel}</label>
+                      <input
+                        type="text"
+                        value={firstName}
+                        onChange={(e) => setFirstName(e.target.value)}
+                        className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold mb-1">{t.lastNameLabel}</label>
+                      <input
+                        type="text"
+                        value={lastName}
+                        onChange={(e) => setLastName(e.target.value)}
+                        className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs"
+                      />
+                    </div>
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold mb-1">{t.displayNameLabel}</label>
+                    <label className="block text-xs font-semibold mb-1">{t.phoneLabel}</label>
+                    <input
+                      type="tel"
+                      value={contactPhone}
+                      onChange={(e) => setContactPhone(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">{t.addressLabel}</label>
                     <input
                       type="text"
-                      value={displayName}
-                      onChange={(e) => setDisplayName(e.target.value)}
+                      value={contactAddress}
+                      onChange={(e) => setContactAddress(e.target.value)}
                       className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs"
                     />
                   </div>
@@ -399,7 +465,7 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
                 <h3 className="text-sm font-bold">{t.menuDownloads}</h3>
                 {matters.filter((m) => m.documentUnlocked || (m.docPackJson && m.docPackJson.length > 0)).length === 0 ? (
                   <p className="text-xs text-zinc-500">
-                    Unlocked complaint PDFs appear here after completing Step 5 for a complaint.
+                    Unlocked official PDF documents appear here after completing Step 5 for a complaint.
                   </p>
                 ) : (
                   matters
@@ -444,11 +510,12 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
                                 key={d.id}
                                 type="button"
                                 onClick={() =>
-                                  downloadTrilingualPdf({
+                                  downloadOfficialDocumentPdf({
                                     fileName: `${m.trackingRef}-${d.id}.pdf`,
-                                    title: d.title,
-                                    subtitle: m.trackingRef,
-                                    sections: [{ heading: d.title, body: d.content }],
+                                    heading: d.title,
+                                    subHeading: `${m.areaSlug} - Ref: ${m.trackingRef}`,
+                                    refCode: m.trackingRef,
+                                    content: d.content,
                                   })
                                 }
                                 className="rounded border border-zinc-300 dark:border-zinc-700 px-2 py-1 text-[11px] hover:bg-zinc-100 dark:hover:bg-zinc-800"
@@ -468,13 +535,19 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
               <div className="space-y-4">
                 <h3 className="text-sm font-bold">{t.menuTokens}</h3>
                 <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-4 space-y-2">
-                  <div className="text-xs text-zinc-500">Daily Free Inquiries</div>
-                  <div className="text-xl font-bold font-mono">
-                    {profile ? `${Math.max(0, 20 - profile.dailyTokensUsed)} / 20 remaining today` : '20 / 20'}
+                  <div className="text-xs text-zinc-500">Public Tier Legal Inquiries</div>
+                  <div className="text-lg font-bold">Unlimited - Free for Common Public Good</div>
+                  <div className="text-xs text-zinc-500">
+                    Premium Status:{' '}
+                    <span className="font-semibold uppercase text-zinc-900 dark:text-white">
+                      {profile?.subscriptionTier === 'premium'
+                        ? `${profile.premiumPlan || 'monthly'} plan active`
+                        : 'Public Tier'}
+                    </span>
                   </div>
                 </div>
                 <div className="space-y-2">
-                  <div className="text-xs font-bold">LKR 500 Fixed-Fee Complaint Receipts</div>
+                  <div className="text-xs font-bold">Payment Receipts (Public Documents & Premium)</div>
                   {profile?.recentPayments.length ? (
                     profile.recentPayments.map((tx) => (
                       <div
@@ -484,17 +557,18 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
                         <div>
                           <div className="font-mono font-semibold">{tx.gatewayRef}</div>
                           <div className="text-[11px] text-zinc-500">
-                            {tx.createdAt.slice(0, 10)} · {tx.paymentMethod?.toUpperCase() || 'CARD'}
+                            {tx.createdAt.slice(0, 10)} · {tx.purpose.replace(/_/g, ' ')} ·{' '}
+                            {tx.paymentMethod?.toUpperCase() || 'CARD'}
                           </div>
                         </div>
                         <div className="text-right">
-                          <div className="font-bold">LKR {tx.amountLkr}</div>
+                          <div className="font-bold">LKR {tx.amountLkr.toLocaleString()}</div>
                           <div className="text-[11px] uppercase text-zinc-500">{tx.status}</div>
                         </div>
                       </div>
                     ))
                   ) : (
-                    <p className="text-xs text-zinc-500">No document payments recorded yet.</p>
+                    <p className="text-xs text-zinc-500">No payments recorded yet.</p>
                   )}
                 </div>
               </div>
@@ -516,7 +590,9 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
                   )}
                 </div>
                 {notifications.length === 0 ? (
-                  <p className="text-xs text-zinc-500">No pathway alerts yet. Updates appear when you unlock, switch, or dispatch complaints.</p>
+                  <p className="text-xs text-zinc-500">
+                    No pathway alerts yet. Updates appear when you unlock, switch, or dispatch complaints.
+                  </p>
                 ) : (
                   notifications.map((n) => (
                     <div
@@ -529,10 +605,10 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-bold">{n.title}</span>
+                        <span className="text-xs font-bold">{n.title.replace(/\u2014/g, '-')}</span>
                         <span className="text-[10px] font-mono text-zinc-500">{n.createdAt.slice(0, 10)}</span>
                       </div>
-                      <p className="text-xs text-zinc-600 dark:text-zinc-400">{n.body}</p>
+                      <p className="text-xs text-zinc-600 dark:text-zinc-400">{n.body.replace(/\u2014/g, '-')}</p>
                     </div>
                   ))
                 )}
@@ -545,7 +621,9 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
                 <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
                   Consent Logged:{' '}
                   <span className="font-mono">
-                    {profile?.pdpaConsentAt ? new Date(profile.pdpaConsentAt).toISOString().slice(0, 10) : 'Recorded on sign-in'}
+                    {profile?.pdpaConsentAt
+                      ? new Date(profile.pdpaConsentAt).toISOString().slice(0, 10)
+                      : 'Recorded on sign-in'}
                   </span>
                 </p>
                 <div className="flex flex-wrap gap-2">
@@ -598,7 +676,7 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
               <form onSubmit={handleSubmitHelpReport} className="space-y-4">
                 <h3 className="text-sm font-bold">{t.menuHelp}</h3>
                 <p className="text-xs text-zinc-600 dark:text-zinc-400">
-                  Flag an inaccurate statute reference or request clarification on any Public Tier step.
+                  Flag an inaccurate statute reference or request clarification on any Public or Premium Tier step.
                 </p>
                 <input
                   type="text"
@@ -629,13 +707,13 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
               <div className="space-y-4">
                 <div className="flex items-center gap-3">
                   <img
-                    src="/assets/aistudio/Logo_34ee5143.jpg"
+                    src="/assets/aistudio/Logo-square_c1450035.png"
                     alt="Neethi"
                     referrerPolicy="no-referrer"
                     className="h-12 w-12 rounded-lg object-cover border border-zinc-200 dark:border-zinc-800"
                   />
                   <div>
-                    <h3 className="text-base font-bold">NEETHI — Sri Lanka</h3>
+                    <h3 className="text-base font-bold">NEETHI - Sri Lanka</h3>
                     <p className="text-xs text-zinc-500">Know your right. Claim it.</p>
                   </div>
                 </div>
@@ -643,7 +721,8 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
                   <p className="font-semibold">{t.disclaimer}</p>
                   <p className="text-zinc-600 dark:text-zinc-400">
                     Neethi maintains strict monochrome independence and uses no Sri Lankan Government, Court, or Law Commission
-                    emblems. Public Tier documents cover 12 core Sri Lankan rights areas with verified statutory citations.
+                    emblems. Public Tier provides unlimited citizen inquiries and LKR 500 fixed-fee document packs, while
+                    Premium Tier empowers legal professionals, corporations, banks, ADR neutrals, and law students.
                   </p>
                 </div>
               </div>

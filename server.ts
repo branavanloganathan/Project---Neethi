@@ -20,6 +20,7 @@ import {
   paymentTransactions,
   pleadingDrafts,
   primaryLegislation,
+  proDeskSessions,
   ragDocumentChunks,
   rightsMaps,
   statutoryClocks,
@@ -30,18 +31,34 @@ import {
 } from './src/db/schema.ts';
 import { ensureSeeded } from './src/db/seed.ts';
 import {
+  authenticateNeethiUser,
+  recordUserLoginVisit,
+  registerNeethiUser,
+  toSafeUserDto,
+} from './src/db/users.ts';
+import {
   askSecondBrain,
+  askStudentAssistant,
+  explainLegalDictionaryTerm,
   generateAdvisorMemo,
   generateLegalPleading,
   generatePublicDocument,
   generatePublicDocumentPack,
   generateStandaloneDocument,
   queryUploadedDocumentRAG,
+  runPremiumDeskAssist,
   summarizeUploadedDocument,
   translateLegalText,
 } from './src/lib/gemini.ts';
 import { runPythonEngine } from './src/lib/python-bridge.ts';
-import { AuthRequest, optionalAuth, requireAuth } from './src/middleware/auth.ts';
+import {
+  AuthRequest,
+  clearNeethiSessionCookie,
+  optionalAuth,
+  requireAuth,
+  setNeethiSessionCookie,
+  signNeethiToken,
+} from './src/middleware/auth.ts';
 
 const app = express();
 const PORT = 3000;
@@ -83,12 +100,184 @@ function getFieldByLang<T extends Record<string, unknown>>(
   return typeof fallback === 'string' ? fallback : '';
 }
 
-const requirePremium = (_req: AuthRequest, res: express.Response, _next: express.NextFunction) => {
-  return res.status(403).json({
-    error: 'Neethi Premium Tier features are currently under development and non-functional in this showcase release.',
-    code: 'PREMIUM_UNDER_DEVELOPMENT',
-  });
+const PREMIUM_PLAN_PRICES_LKR: Record<string, number> = {
+  monthly: 1550,
+  half_year: 7550,
+  annual: 14950,
 };
+
+const PREMIUM_ADDON_PRICES_LKR: Record<string, number> = {
+  doc_reader: 500,
+  doc_generator: 1000,
+  doc_translator: 2000,
+  phrase_translator: 500,
+  legal_dictionary: 500,
+};
+
+function cleanDash(value: string): string {
+  return value.replace(/\u2014|\u2013/g, '-');
+}
+
+const requirePremium = (req: AuthRequest, res: express.Response, next: express.NextFunction) => {
+  if (!req.dbUser || req.dbUser.subscriptionTier !== 'premium') {
+    return res.status(403).json({
+      error: 'Activate a Neethi Premium Plan to unlock this professional workspace.',
+      code: 'PREMIUM_PLAN_REQUIRED',
+    });
+  }
+  next();
+};
+
+// ---------------- AUTHENTICATION (NEETHI NATIVE + GOOGLE SESSION) ----------------
+
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    await initCorpusOnce();
+    const {
+      firstName,
+      lastName,
+      email,
+      contactPhone,
+      contactAddress,
+      password,
+      confirmPassword,
+      preferredLang = 'en',
+      consentGranted,
+    } = req.body as {
+      firstName?: string;
+      lastName?: string;
+      email?: string;
+      contactPhone?: string;
+      contactAddress?: string;
+      password?: string;
+      confirmPassword?: string;
+      preferredLang?: string;
+      consentGranted?: boolean;
+    };
+
+    if (!firstName?.trim() || firstName.trim().length < 2) {
+      return res.status(400).json({ error: 'Please enter a valid first name (at least 2 characters).' });
+    }
+    if (!lastName?.trim() || lastName.trim().length < 2) {
+      return res.status(400).json({ error: 'Please enter a valid last name (at least 2 characters).' });
+    }
+    const cleanEmail = (email || '').trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Please provide a valid contact email address.' });
+    }
+    const digitsOnly = (contactPhone || '').replace(/[^\d]/g, '');
+    if (digitsOnly.length < 9 || digitsOnly.length > 15) {
+      return res.status(400).json({ error: 'Please provide a valid contact phone number (9 to 15 digits).' });
+    }
+    if (!contactAddress?.trim() || contactAddress.trim().length < 5) {
+      return res.status(400).json({ error: 'Please provide a valid postal/contact address.' });
+    }
+    if (!password || password.length < 8) {
+      return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+    }
+    if (!/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
+      return res.status(400).json({ error: 'Password must include both letters and at least one number.' });
+    }
+    if (password !== confirmPassword) {
+      return res.status(400).json({ error: 'Password and confirm password do not match.' });
+    }
+    if (!consentGranted) {
+      return res.status(400).json({ error: 'PDPA Act No. 9 of 2022 consent is required to register.' });
+    }
+
+    const lang = ['en', 'si', 'ta'].includes(preferredLang) ? (preferredLang as 'en' | 'si' | 'ta') : 'en';
+    const created = await registerNeethiUser({
+      firstName,
+      lastName,
+      email: cleanEmail,
+      contactPhone: contactPhone || '',
+      contactAddress: contactAddress || '',
+      password,
+      preferredLang: lang,
+    });
+
+    await db.insert(notifications).values({
+      userUid: created.uid,
+      title: `Welcome ${created.firstName}!`,
+      body: 'Your Neethi account is verified and ready. Public Tier inquiries are unlimited and free.',
+      kind: 'welcome',
+    });
+
+    const token = signNeethiToken(created.uid, created.email);
+    setNeethiSessionCookie(res, token);
+
+    return res.status(201).json({
+      token,
+      user: toSafeUserDto(created),
+      isFirstSignIn: true,
+    });
+  } catch (error: unknown) {
+    if (error instanceof Error && error.message === 'ACCOUNT_EXISTS') {
+      return res.status(409).json({ error: 'An account with this email already exists. Please log in instead.' });
+    }
+    console.error('POST /api/auth/register error:', error);
+    return res.status(500).json({ error: 'Failed to create Neethi account.' });
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    await initCorpusOnce();
+    const { email, password } = req.body as { email?: string; password?: string };
+    const cleanEmail = (email || '').trim().toLowerCase();
+    if (!cleanEmail || !password) {
+      return res.status(400).json({ error: 'Email and password are required.' });
+    }
+
+    const user = await authenticateNeethiUser(cleanEmail, password);
+    if (!user) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+
+    const token = signNeethiToken(user.uid, user.email);
+    setNeethiSessionCookie(res, token);
+
+    return res.json({
+      token,
+      user: toSafeUserDto(user),
+      isFirstSignIn: false,
+    });
+  } catch (error) {
+    console.error('POST /api/auth/login error:', error);
+    return res.status(500).json({ error: 'Unable to log in right now.' });
+  }
+});
+
+app.post('/api/auth/logout', (_req, res) => {
+  clearNeethiSessionCookie(res);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/session', optionalAuth, async (req: AuthRequest, res) => {
+  try {
+    await initCorpusOnce();
+    if (!req.dbUser) {
+      return res.json({ authenticated: false, user: null });
+    }
+    return res.json({
+      authenticated: true,
+      user: toSafeUserDto(req.dbUser),
+    });
+  } catch (error) {
+    console.error('GET /api/auth/session error:', error);
+    return res.status(500).json({ error: 'Unable to inspect session.' });
+  }
+});
+
+app.post('/api/auth/record-visit', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const updated = await recordUserLoginVisit(req.dbUser!.uid);
+    res.json({ user: toSafeUserDto(updated || req.dbUser!) });
+  } catch (error) {
+    console.error('POST /api/auth/record-visit error:', error);
+    res.status(500).json({ error: 'Failed to record session visit.' });
+  }
+});
 
 // ---------------- HEALTH & PROFILE ----------------
 
@@ -114,15 +303,9 @@ app.get('/api/me', requireAuth, async (req: AuthRequest, res) => {
       .limit(15);
 
     res.json({
-      uid: user.uid,
-      email: user.email,
-      displayName: user.displayName,
-      role: user.role,
-      subscriptionTier: user.subscriptionTier,
-      preferredLang: user.preferredLang,
-      dailyTokensUsed: user.dailyTokensUsed,
-      dailyTokenLimit: 20,
-      pdpaConsentAt: user.pdpaConsentAt,
+      ...toSafeUserDto(user),
+      unlimitedQueries: true,
+      dailyTokenLimit: null,
       recentPayments: payments,
     });
   } catch (error) {
@@ -134,9 +317,22 @@ app.get('/api/me', requireAuth, async (req: AuthRequest, res) => {
 app.patch('/api/me', requireAuth, async (req: AuthRequest, res) => {
   try {
     const uid = req.user!.uid;
-    const { preferredLang, displayName, consentGranted, consentType } = req.body as {
+    const {
+      preferredLang,
+      displayName,
+      firstName,
+      lastName,
+      contactPhone,
+      contactAddress,
+      consentGranted,
+      consentType,
+    } = req.body as {
       preferredLang?: string;
       displayName?: string;
+      firstName?: string;
+      lastName?: string;
+      contactPhone?: string;
+      contactAddress?: string;
       consentGranted?: boolean;
       consentType?: string;
     };
@@ -145,8 +341,25 @@ app.patch('/api/me', requireAuth, async (req: AuthRequest, res) => {
     if (preferredLang && ['en', 'si', 'ta'].includes(preferredLang)) {
       updates.preferredLang = preferredLang;
     }
-    if (typeof displayName === 'string') {
-      updates.displayName = displayName.slice(0, 120);
+    if (typeof firstName === 'string' && firstName.trim()) {
+      updates.firstName = firstName.trim().slice(0, 60);
+    }
+    if (typeof lastName === 'string') {
+      updates.lastName = lastName.trim().slice(0, 60);
+    }
+    if (typeof contactPhone === 'string') {
+      updates.contactPhone = contactPhone.trim().slice(0, 40);
+    }
+    if (typeof contactAddress === 'string') {
+      updates.contactAddress = contactAddress.trim().slice(0, 240);
+    }
+    if (typeof displayName === 'string' && displayName.trim()) {
+      updates.displayName = displayName.trim().slice(0, 120);
+    } else if (typeof firstName === 'string' || typeof lastName === 'string') {
+      const fn = updates.firstName ?? req.dbUser?.firstName ?? '';
+      const ln = updates.lastName ?? req.dbUser?.lastName ?? '';
+      const combined = `${fn} ${ln}`.trim();
+      if (combined) updates.displayName = combined.slice(0, 120);
     }
     if (consentGranted) {
       updates.pdpaConsentAt = new Date();
@@ -163,7 +376,7 @@ app.patch('/api/me', requireAuth, async (req: AuthRequest, res) => {
     }
 
     const updated = await db.select().from(users).where(eq(users.uid, uid));
-    res.json(updated[0]);
+    res.json(updated[0] ? toSafeUserDto(updated[0]) : null);
   } catch (error) {
     console.error('PATCH /api/me error:', error);
     res.status(500).json({ error: 'Unable to update preferences.' });
@@ -191,7 +404,7 @@ app.get('/api/pdpa/export', requireAuth, async (req: AuthRequest, res) => {
     res.json({
       exportedAt: new Date().toISOString(),
       statute: 'Personal Data Protection Act No. 9 of 2022 (Sri Lanka)',
-      profile,
+      profile: profile ? toSafeUserDto(profile) : null,
       matters: userMatters,
       uploads,
       consents,
@@ -206,6 +419,7 @@ app.delete('/api/pdpa/account', requireAuth, async (req: AuthRequest, res) => {
   try {
     const uid = req.user!.uid;
     await db.delete(users).where(eq(users.uid, uid));
+    clearNeethiSessionCookie(res);
     res.json({ deleted: true, message: 'All personal records, matters, and isolated uploads erased.' });
   } catch (error) {
     console.error('PDPA delete error:', error);
@@ -245,12 +459,6 @@ app.post('/api/public/ask', optionalAuth, async (req: AuthRequest, res) => {
 
     if (!query || query.trim().length < 4) {
       return res.status(400).json({ error: 'Please describe your legal question clearly.' });
-    }
-
-    if (req.dbUser && req.dbUser.subscriptionTier !== 'premium' && req.dbUser.dailyTokensUsed >= 20) {
-      return res.status(429).json({
-        error: 'Daily free inquiry allowance (20/day) reached. Try again tomorrow or upgrade.',
-      });
     }
 
     const [areaRow] = areaSlug
@@ -307,7 +515,8 @@ app.post('/api/public/ask', optionalAuth, async (req: AuthRequest, res) => {
       areaSlug: activeArea.areaSlug,
       authorityContact: activeArea.authorityContact,
       docTemplates: activeArea.docTemplates,
-      tokensRemaining: req.dbUser ? Math.max(0, 19 - req.dbUser.dailyTokensUsed) : null,
+      tokensRemaining: null,
+      unlimited: true,
     });
   } catch (error: unknown) {
     console.error('/api/public/ask error:', error);
@@ -542,12 +751,16 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
     language = 'en',
     areaSlug,
     userFacts,
+    plan,
+    addons,
   } = req.body as {
     purpose: 'public_doc_attempt' | 'premium_subscription';
     matterId?: number;
     paymentMethod?: string;
     language?: string;
     areaSlug?: string;
+    plan?: 'monthly' | 'half_year' | 'annual';
+    addons?: string[];
     userFacts?: {
       complainantName: string;
       complainantAddress: string;
@@ -564,9 +777,57 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
     await initCorpusOnce();
 
     if (purpose === 'premium_subscription') {
-      return res.status(403).json({
-        error: 'Neethi Premium Tier subscriptions and paid add-ons are currently under development and non-functional.',
-        code: 'PREMIUM_UNDER_DEVELOPMENT',
+      const selectedPlan = plan && PREMIUM_PLAN_PRICES_LKR[plan] ? plan : 'monthly';
+      const validAddons = Array.isArray(addons)
+        ? addons.filter((code) => Boolean(PREMIUM_ADDON_PRICES_LKR[code]))
+        : [];
+      const baseAmount = PREMIUM_PLAN_PRICES_LKR[selectedPlan];
+      const addonsAmount = validAddons.reduce(
+        (sum, code) => sum + (PREMIUM_ADDON_PRICES_LKR[code] || 0),
+        0
+      );
+      const totalLkr = baseAmount + addonsAmount;
+      const gatewayRef = `PRO-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+
+      const [tx] = await db
+        .insert(paymentTransactions)
+        .values({
+          userUid: uid,
+          matterId: null,
+          purpose: 'premium_subscription',
+          attemptNumber: 1,
+          amountLkr: totalLkr,
+          gatewayRef,
+          paymentMethod,
+          status: 'paid',
+        })
+        .returning();
+
+      const [updatedUser] = await db
+        .update(users)
+        .set({
+          subscriptionTier: 'premium',
+          premiumPlan: selectedPlan,
+          activeAddonsJson: validAddons,
+          role: 'lawyer',
+        })
+        .where(eq(users.uid, uid))
+        .returning();
+
+      await db.insert(notifications).values({
+        userUid: uid,
+        title: `Premium Tier Activated (${selectedPlan.replace('_', '-')})`,
+        body: `Subscription (${baseAmount.toLocaleString()} LKR) and ${validAddons.length} add-on(s) active. Total: ${totalLkr.toLocaleString()} LKR (Ref: ${gatewayRef}).`,
+        kind: 'premium_activation',
+      });
+
+      return res.json({
+        transaction: tx,
+        user: updatedUser ? toSafeUserDto(updatedUser) : null,
+        totalLkr,
+        plan: selectedPlan,
+        addons: validAddons,
+        refunded: false,
       });
     }
 
@@ -818,8 +1079,8 @@ app.post('/api/public/matters/:id/dispatch-email', requireAuth, async (req: Auth
       return res.status(400).json({ error: 'A valid recipient authority email address is required.' });
     }
 
-    const finalSubject = subject?.trim() || `[${matter.trackingRef}] ${matter.title}`;
-    const finalBody = bodyText?.trim() || matter.documentDraftText || matter.enquiryText;
+    const finalSubject = cleanDash(subject?.trim() || `[${matter.trackingRef}] ${matter.title}`);
+    const finalBody = cleanDash(bodyText?.trim() || matter.documentDraftText || matter.enquiryText);
     const gmailToken = String(req.headers['x-gmail-token'] || '').trim();
 
     let gmailMessageId = '';
@@ -1065,7 +1326,7 @@ app.post('/api/public/matters/:id/milestone', requireAuth, async (req: AuthReque
     await db.insert(notifications).values({
       userUid: uid,
       matterId,
-      title: `${matter.trackingRef} — ${label.trim()}`,
+      title: `${matter.trackingRef} - ${label.trim()}`,
       body: note.trim() || `Complaint status updated to ${nextStatus || stage}.`,
       kind: 'milestone',
     });
@@ -1171,7 +1432,7 @@ app.get('/api/public/lawyers-nearby', async (req, res) => {
     },
     {
       id: 'lac-kandy',
-      name: 'Legal Aid Commission — Kandy Regional Centre',
+      name: 'Legal Aid Commission - Kandy Regional Centre',
       address: 'Court Complex, Yatinuwara Veediya, Kandy',
       lat: 7.2921,
       lng: 80.635,
@@ -1181,7 +1442,7 @@ app.get('/api/public/lawyers-nearby', async (req, res) => {
     },
     {
       id: 'lac-galle',
-      name: 'Legal Aid Commission — Galle Regional Centre',
+      name: 'Legal Aid Commission - Galle Regional Centre',
       address: 'Fort Court Complex, Galle',
       lat: 6.0282,
       lng: 80.217,
@@ -1374,7 +1635,7 @@ app.get('/api/news', async (req, res) => {
   }
 });
 
-// ---------------- PREMIUM TIER: CHAMBER, ADVISOR & SECRETARY (PHASES 01–03) ----------------
+// ---------------- PREMIUM TIER: CHAMBER, ADVISOR & SECRETARY (PHASES 01-03) ----------------
 
 app.get('/api/pro/cases', requireAuth, requirePremium, async (req: AuthRequest, res) => {
   try {
@@ -1796,7 +2057,7 @@ app.post('/api/pro/secretary/pleading', requireAuth, requirePremium, async (req:
       opponentName: chamberCase.opponentName,
       claimValueLkr: chamberCase.claimValueLkr,
       factsSummary: factsText,
-      statutes: laws.map((l) => `${l.actNumber} — ${l.titleEn}`),
+      statutes: laws.map((l) => `${l.actNumber} - ${l.titleEn}`),
       evidenceMarks: ev.map((e) => `${e.markCode}: ${e.title}`),
       customInstructions,
     });
@@ -2052,7 +2313,7 @@ app.post('/api/pro/plugins/generate-document', requireAuth, requirePremium, asyn
       opponentName: opponentName?.trim() || 'Respondent / Defendant',
       claimValueLkr: Number(claimValueLkr) || 0,
       facts: facts.trim(),
-      statutes: laws.map((l) => `${l.actNumber} — ${l.titleEn}`),
+      statutes: laws.map((l) => `${l.actNumber} - ${l.titleEn}`),
     });
 
     res.json({ documentText });
@@ -2061,6 +2322,214 @@ app.post('/api/pro/plugins/generate-document', requireAuth, requirePremium, asyn
     res.status(geminiErrorStatus(error)).json({
       error: error instanceof Error ? error.message : 'Failed to generate legal document.',
     });
+  }
+});
+
+// ---------------- PREMIUM SPECIALIST DESKS & STUDENT ASSISTANT ----------------
+
+app.get('/api/pro/desk-sessions', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const deskType = typeof req.query.deskType === 'string' ? req.query.deskType : '';
+    const rows = deskType
+      ? await db
+          .select()
+          .from(proDeskSessions)
+          .where(and(eq(proDeskSessions.userUid, uid), eq(proDeskSessions.deskType, deskType)))
+          .orderBy(desc(proDeskSessions.createdAt))
+          .limit(25)
+      : await db
+          .select()
+          .from(proDeskSessions)
+          .where(eq(proDeskSessions.userUid, uid))
+          .orderBy(desc(proDeskSessions.createdAt))
+          .limit(35);
+    res.json(rows);
+  } catch (error) {
+    console.error('GET /api/pro/desk-sessions error:', error);
+    res.status(500).json({ error: 'Failed to load workspace sessions.' });
+  }
+});
+
+app.post('/api/pro/desk-assist', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+  try {
+    await initCorpusOnce();
+    const uid = req.user!.uid;
+    const {
+      deskType,
+      subSector = '',
+      language = 'en',
+      title,
+      partyA = '',
+      partyB = '',
+      facts,
+    } = req.body as {
+      deskType: 'practice_sim' | 'corporate' | 'banking' | 'adr';
+      subSector?: string;
+      language?: string;
+      title?: string;
+      partyA?: string;
+      partyB?: string;
+      facts?: string;
+    };
+
+    if (!['practice_sim', 'corporate', 'banking', 'adr'].includes(deskType)) {
+      return res.status(400).json({ error: 'Invalid specialist desk selected.' });
+    }
+    if (!facts?.trim() || facts.trim().length < 10) {
+      return res.status(400).json({ error: 'Please describe the matter facts or legal instruction.' });
+    }
+
+    const laws = await db.select().from(primaryLegislation).limit(8);
+    const lang = ['en', 'si', 'ta'].includes(language) ? language : 'en';
+    const sessionTitle = cleanDash((title || `${deskType.toUpperCase()} - ${subSector || 'Brief'}`).trim()).slice(0, 160);
+
+    const responseText = await runPremiumDeskAssist({
+      deskType,
+      subSector: subSector || deskType,
+      language: lang,
+      title: sessionTitle,
+      partyA: partyA.trim(),
+      partyB: partyB.trim(),
+      facts: facts.trim(),
+      statutes: laws.map((l) => `${l.actNumber} - ${l.titleEn}`),
+    });
+
+    const [saved] = await db
+      .insert(proDeskSessions)
+      .values({
+        userUid: uid,
+        deskType,
+        subSector: subSector.slice(0, 100),
+        language: lang,
+        title: sessionTitle,
+        promptText: facts.trim(),
+        responseText,
+      })
+      .returning();
+
+    res.json(saved);
+  } catch (error: unknown) {
+    console.error('POST /api/pro/desk-assist error:', error);
+    res.status(geminiErrorStatus(error)).json({
+      error: error instanceof Error ? error.message : 'Unable to run specialist legal desk.',
+    });
+  }
+});
+
+app.post('/api/pro/student/ask', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+  try {
+    await initCorpusOnce();
+    const uid = req.user!.uid;
+    const {
+      level = 'LL.B / Sri Lanka Law College',
+      question,
+      language = 'en',
+    } = req.body as {
+      level?: string;
+      question?: string;
+      language?: string;
+    };
+
+    if (!question?.trim() || question.trim().length < 4) {
+      return res.status(400).json({ error: 'Please enter a legal study question.' });
+    }
+
+    const laws = await db.select().from(primaryLegislation).limit(8);
+    const cases = await db.select().from(caseReports).limit(6);
+    const lang = ['en', 'si', 'ta'].includes(language) ? language : 'en';
+
+    const answerText = await askStudentAssistant({
+      level,
+      question: question.trim(),
+      language: lang,
+      statutes: laws.map((l) => `${l.actNumber} - ${l.titleEn}`),
+      cases: cases.map((c) => `${c.caseName} (${c.citation}) - ${c.heldEn}`),
+    });
+
+    const [saved] = await db
+      .insert(proDeskSessions)
+      .values({
+        userUid: uid,
+        deskType: 'student_ai',
+        subSector: level.slice(0, 80),
+        language: lang,
+        title: cleanDash(question.trim()).slice(0, 120),
+        promptText: question.trim(),
+        responseText: answerText,
+      })
+      .returning();
+
+    res.json(saved);
+  } catch (error: unknown) {
+    console.error('POST /api/pro/student/ask error:', error);
+    res.status(geminiErrorStatus(error)).json({
+      error: error instanceof Error ? error.message : 'Student AI Assistant unavailable.',
+    });
+  }
+});
+
+app.post('/api/pro/plugins/dictionary-lookup', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+  try {
+    const { term, language = 'en' } = req.body as { term?: string; language?: string };
+    if (!term?.trim() || term.trim().length < 2) {
+      return res.status(400).json({ error: 'Enter a legal term or Latin maxim to look up.' });
+    }
+    const lang = ['en', 'si', 'ta'].includes(language) ? language : 'en';
+    const entry = await explainLegalDictionaryTerm({
+      term: term.trim(),
+      language: lang,
+    });
+    res.json(entry);
+  } catch (error: unknown) {
+    console.error('POST /api/pro/plugins/dictionary-lookup error:', error);
+    res.status(geminiErrorStatus(error)).json({
+      error: error instanceof Error ? error.message : 'Dictionary lookup failed.',
+    });
+  }
+});
+
+app.post('/api/pro/addons/activate', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const { addonCode, action = 'activate' } = req.body as {
+      addonCode?: string;
+      action?: 'activate' | 'deactivate';
+    };
+    if (!addonCode || !PREMIUM_ADDON_PRICES_LKR[addonCode]) {
+      return res.status(400).json({ error: 'Unknown add-on module.' });
+    }
+    const current = Array.isArray(req.dbUser?.activeAddonsJson) ? req.dbUser!.activeAddonsJson : [];
+    const nextAddons =
+      action === 'deactivate'
+        ? current.filter((c) => c !== addonCode)
+        : Array.from(new Set([...current, addonCode]));
+
+    if (action !== 'deactivate' && !current.includes(addonCode)) {
+      const price = PREMIUM_ADDON_PRICES_LKR[addonCode];
+      const gatewayRef = `ADDON-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+      await db.insert(paymentTransactions).values({
+        userUid: uid,
+        matterId: null,
+        purpose: 'premium_subscription',
+        attemptNumber: 1,
+        amountLkr: price,
+        gatewayRef,
+        paymentMethod: 'card',
+        status: 'paid',
+      });
+    }
+
+    const [updated] = await db
+      .update(users)
+      .set({ activeAddonsJson: nextAddons })
+      .where(eq(users.uid, uid))
+      .returning();
+
+    res.json({ user: updated ? toSafeUserDto(updated) : null, activeAddonsJson: nextAddons });
+  } catch (error) {
+    console.error('POST /api/pro/addons/activate error:', error);
+    res.status(500).json({ error: 'Failed to update add-on status.' });
   }
 });
 

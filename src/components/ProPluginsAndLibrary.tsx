@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   BookOpen,
+  Download,
   FileSearch,
   FileText,
   Languages,
@@ -11,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
 import type { Lang } from '../lib/i18n';
+import { downloadOfficialDocumentPdf } from '../lib/pdf';
 
 export type ProPluginTab =
   | 'rag-reader'
@@ -171,6 +173,9 @@ export const ProPluginsAndLibrary: React.FC<{ activeTab: ProPluginTab }> = ({ ac
   // Dictionary
   const [dictQuery, setDictQuery] = useState('');
   const [dictRows, setDictRows] = useState<DictRow[]>([]);
+  const [customTermInput, setCustomTermInput] = useState('');
+  const [customTermBusy, setCustomTermBusy] = useState(false);
+  const [customTermError, setCustomTermError] = useState('');
 
   // Case Library
   const [caseSeries, setCaseSeries] = useState<'ALL' | 'NLR' | 'SLR' | 'OTHER'>('ALL');
@@ -337,6 +342,25 @@ export const ProPluginsAndLibrary: React.FC<{ activeTab: ProPluginTab }> = ({ ac
     }
   };
 
+  const handleLookupCustomTerm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!customTermInput.trim()) return;
+    setCustomTermBusy(true);
+    setCustomTermError('');
+    try {
+      const entry = await apiFetch<Omit<DictRow, 'id'>>('/api/pro/plugins/dictionary-lookup', {
+        method: 'POST',
+        body: JSON.stringify({ term: customTermInput.trim(), language: lang }),
+      });
+      setDictRows((prev) => [{ id: Date.now(), ...entry }, ...prev]);
+      setCustomTermInput('');
+    } catch (err: unknown) {
+      setCustomTermError(err instanceof Error ? err.message : 'Unable to resolve legal term.');
+    } finally {
+      setCustomTermBusy(false);
+    }
+  };
+
   const safeUploads = uploads.filter((u): u is UploadRow => Boolean(u && u.id));
   const selectedUpload = safeUploads.find((u) => u.id === selectedUploadId) || null;
 
@@ -345,7 +369,7 @@ export const ProPluginsAndLibrary: React.FC<{ activeTab: ProPluginTab }> = ({ ac
       <div className="space-y-6">
         <div className="border-b border-zinc-200 dark:border-zinc-800 pb-4">
           <h2 className="text-xl font-bold text-zinc-950 dark:text-white">
-            Legal Document Reader & Summarizer (RAG Application — EN / සිංහල / தமிழ்)
+            Legal Document Reader & Summarizer (RAG Application - EN / සිංහල / தமிழ்)
           </h2>
           <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
             PDPA-isolated vault · Python 3.11 clause chunking · Citation-pinned [Chunk N] Q&A and 6-part practitioner summaries in your active language.
@@ -414,6 +438,40 @@ export const ProPluginsAndLibrary: React.FC<{ activeTab: ProPluginTab }> = ({ ac
 
             {selectedUpload?.summaryJson ? (
               <div className="space-y-3 text-xs">
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadOfficialDocumentPdf({
+                        fileName: `document-summary-${selectedUpload.id}.pdf`,
+                        heading: `Document Analysis - ${selectedUpload.fileName}`,
+                        subHeading: 'Formal Legal Document Summary & Risk Audit',
+                        refCode: selectedUpload.fileName,
+                        content: [
+                          `EXECUTIVE SUMMARY\n${selectedUpload.summaryJson?.executiveSummary || ''}`,
+                          selectedUpload.summaryJson?.partiesAndCapacity?.length
+                            ? `PARTIES & CAPACITY\n- ${selectedUpload.summaryJson.partiesAndCapacity.join('\n- ')}`
+                            : '',
+                          selectedUpload.summaryJson?.chronology?.length
+                            ? `CHRONOLOGY\n- ${selectedUpload.summaryJson.chronology.join('\n- ')}`
+                            : '',
+                          selectedUpload.summaryJson?.legalIssues?.length
+                            ? `LEGAL ISSUES\n- ${selectedUpload.summaryJson.legalIssues.join('\n- ')}`
+                            : '',
+                          selectedUpload.summaryJson?.proceduralGapsOrRisks?.length
+                            ? `PROCEDURAL GAPS & RISKS\n- ${selectedUpload.summaryJson.proceduralGapsOrRisks.join('\n- ')}`
+                            : '',
+                        ]
+                          .filter(Boolean)
+                          .join('\n\n'),
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-[11px] font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Download Summary (.pdf)</span>
+                  </button>
+                </div>
                 <p className="rounded-lg bg-zinc-50 dark:bg-zinc-950 p-3 text-zinc-800 dark:text-zinc-200">
                   {selectedUpload.summaryJson.executiveSummary}
                 </p>
@@ -538,9 +596,29 @@ export const ProPluginsAndLibrary: React.FC<{ activeTab: ProPluginTab }> = ({ ac
             </button>
           </form>
 
-          <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 lg:col-span-7">
-            <h3 className="text-sm font-bold text-zinc-950 dark:text-white">Generated Draft</h3>
-            <pre className="mt-3 max-h-[460px] overflow-y-auto whitespace-pre-wrap rounded-xl bg-zinc-50 dark:bg-zinc-950 p-4 font-sans text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
+          <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 lg:col-span-7 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-zinc-950 dark:text-white">Generated Draft</h3>
+              {genOutput && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadOfficialDocumentPdf({
+                      fileName: `legal-draft-${lang}.pdf`,
+                      heading: genForum,
+                      subHeading: `${genClient || 'Party A'} v. ${genOpponent || 'Party B'}`,
+                      refCode: genForum,
+                      content: genOutput,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-950 dark:bg-white px-3 py-1.5 text-[11px] font-semibold text-white dark:text-zinc-950"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Download Official Document (.pdf)</span>
+                </button>
+              )}
+            </div>
+            <pre className="max-h-[460px] overflow-y-auto whitespace-pre-wrap rounded-xl bg-zinc-50 dark:bg-zinc-950 p-4 font-sans text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
               {genOutput || 'Complete the form and click Generate Legal Document to produce a structured draft in English, Sinhala, or Tamil.'}
             </pre>
           </div>
@@ -612,11 +690,35 @@ export const ProPluginsAndLibrary: React.FC<{ activeTab: ProPluginTab }> = ({ ac
           </div>
 
           <div className="space-y-4 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5">
-            <div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-semibold text-zinc-950 dark:text-white">
                 Formal Sri Lankan Court Register
               </h3>
-              <pre className="mt-2 min-h-[140px] whitespace-pre-wrap rounded-xl bg-zinc-50 dark:bg-zinc-950 p-3 font-sans text-xs text-zinc-800 dark:text-zinc-200">
+              {transOutput?.formalTranslation && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadOfficialDocumentPdf({
+                      fileName: `translated-legal-document-${srcLang}-to-${dstLang}.pdf`,
+                      heading: 'Certified Official Legal Translation',
+                      subHeading: `Source: ${srcLang.toUpperCase()} - Target: ${dstLang.toUpperCase()}`,
+                      refCode: `${srcLang.toUpperCase()}-${dstLang.toUpperCase()}`,
+                      content: `${transOutput.formalTranslation}\n\n${
+                        transOutput.plainExplanation
+                          ? `EXPLANATORY NOTE\n${transOutput.plainExplanation}`
+                          : ''
+                      }`,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-950 dark:bg-white px-3 py-1.5 text-[11px] font-semibold text-white dark:text-zinc-950"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Download Official PDF</span>
+                </button>
+              )}
+            </div>
+            <div>
+              <pre className="mt-1 min-h-[140px] whitespace-pre-wrap rounded-xl bg-zinc-50 dark:bg-zinc-950 p-3 font-sans text-xs text-zinc-800 dark:text-zinc-200">
                 {transOutput?.formalTranslation || 'Formal court-style translation will appear here.'}
               </pre>
             </div>
@@ -664,6 +766,28 @@ export const ProPluginsAndLibrary: React.FC<{ activeTab: ProPluginTab }> = ({ ac
           </div>
         </div>
 
+        <form
+          onSubmit={handleLookupCustomTerm}
+          className="flex flex-wrap items-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-3"
+        >
+          <input
+            type="text"
+            value={customTermInput}
+            onChange={(e) => setCustomTermInput(e.target.value)}
+            placeholder="Lookup any custom legal term or Latin maxim via AI (e.g., Res Judicata, Nemo Dat, Ultra Vires)..."
+            className="flex-1 min-w-[220px] rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs"
+          />
+          <button
+            type="submit"
+            disabled={customTermBusy || customTermInput.trim().length < 2}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-semibold text-white dark:text-zinc-950 disabled:opacity-50"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            <span>{customTermBusy ? 'Looking Up...' : 'AI Trilingual Lookup'}</span>
+          </button>
+          {customTermError && <p className="w-full text-xs text-red-600">{customTermError}</p>}
+        </form>
+
         <div className="grid gap-4 md:grid-cols-2">
           {dictRows.length === 0 ? (
             <div className="col-span-full rounded-xl border border-zinc-200 dark:border-zinc-800 p-8 text-center text-xs text-zinc-500">
@@ -704,7 +828,7 @@ export const ProPluginsAndLibrary: React.FC<{ activeTab: ProPluginTab }> = ({ ac
         <div className="flex flex-col gap-3 border-b border-zinc-200 dark:border-zinc-800 pb-4 md:flex-row md:items-center md:justify-between">
           <div>
             <h2 className="text-xl font-bold text-zinc-950 dark:text-white">
-              Free Case Library (NLR, SLR & Other Reports — Included Free)
+              Free Case Library (NLR, SLR & Other Reports - Included Free)
             </h2>
             <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
               Primary Sri Lankan appellate digests with ratio decidendi & structured facts/reasoning in EN, SI, TA.
@@ -760,13 +884,38 @@ export const ProPluginsAndLibrary: React.FC<{ activeTab: ProPluginTab }> = ({ ac
           <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 lg:col-span-7">
             {selectedCase ? (
               <div className="space-y-4 text-xs">
-                <div className="border-b border-zinc-200 dark:border-zinc-800 pb-3">
-                  <div className="font-mono text-zinc-500">
-                    {selectedCase.citation} · {selectedCase.court} · {selectedCase.judges}
+                <div className="flex flex-wrap items-start justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-3">
+                  <div>
+                    <div className="font-mono text-zinc-500">
+                      {selectedCase.citation} · {selectedCase.court} · {selectedCase.judges}
+                    </div>
+                    <h3 className="mt-1 text-lg font-bold text-zinc-950 dark:text-white">
+                      {selectedCase.caseName}
+                    </h3>
                   </div>
-                  <h3 className="mt-1 text-lg font-bold text-zinc-950 dark:text-white">
-                    {selectedCase.caseName}
-                  </h3>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadOfficialDocumentPdf({
+                        fileName: `${selectedCase.citation.replace(/\s+/g, '-')}-digest.pdf`,
+                        heading: `${selectedCase.caseName} (${selectedCase.citation})`,
+                        subHeading: `${selectedCase.court} - Judges: ${selectedCase.judges}`,
+                        refCode: selectedCase.citation,
+                        content: [
+                          `HELD\n${l(selectedCase as unknown as Record<string, unknown>, 'held', lang)}`,
+                          `RATIO DECIDENDI\n${l(selectedCase as unknown as Record<string, unknown>, 'ratio', lang)}`,
+                          `FACTS\n${l(selectedCase as unknown as Record<string, unknown>, 'facts', lang)}`,
+                          `REASONING\n${l(selectedCase as unknown as Record<string, unknown>, 'reasoning', lang)}`,
+                          `FINAL ORDER\n${l(selectedCase as unknown as Record<string, unknown>, 'finalOrder', lang)}`,
+                          `STATUTES REFERENCED\n${selectedCase.statutoryRefs.join(', ')}`,
+                        ].join('\n\n'),
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-[11px] font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Official PDF</span>
+                  </button>
                 </div>
                 <div>
                   <h4 className="font-semibold text-zinc-950 dark:text-white">Held</h4>

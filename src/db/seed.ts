@@ -1,4 +1,4 @@
-import { count, eq } from 'drizzle-orm';
+import { count, eq, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   caseReports,
@@ -12,6 +12,16 @@ import {
 
 const CHECKED_DATE = '2026-12-08';
 
+async function sanitizeExistingSeedEmDashes() {
+  try {
+    await db.execute(sql`UPDATE case_reports SET legal_area = REPLACE(legal_area, '—', '-') WHERE legal_area LIKE '%—%'`);
+    await db.execute(sql`UPDATE legal_dictionary SET latin_root = REPLACE(latin_root, '—', '-') WHERE latin_root LIKE '%—%'`);
+    await db.execute(sql`UPDATE legal_news SET summary_en = REPLACE(summary_en, '—', '-') WHERE summary_en LIKE '%—%'`);
+  } catch {
+    // ignore if tables are not populated yet
+  }
+}
+
 export async function ensureSeeded() {
   try {
     const [{ value: rightsCount }] = await db.select({ value: count() }).from(rightsMaps);
@@ -24,7 +34,10 @@ export async function ensureSeeded() {
       .from(legalNews)
       .where(eq(legalNews.slug, 'global-ai-evidence-standards-2026'));
 
-    if (rightsCount >= 12 && sampleRight?.url && globalNews) return;
+    if (rightsCount >= 12 && sampleRight?.url && globalNews) {
+      await sanitizeExistingSeedEmDashes();
+      return;
+    }
 
     // 1. Primary Legislation (Acts, Ordinances, Amendments, Constitution)
     const insertedLaws = await db
@@ -513,7 +526,7 @@ export async function ensureSeeded() {
           court: 'Supreme Court / Civil Appellate Practice',
           judges: 'Appellate Bench',
           decisionDate: '2009-03-11',
-          legalArea: 'Civil Procedure — Security for Costs (CPC ss.416–418)',
+          legalArea: 'Civil Procedure - Security for Costs (CPC ss.416–418)',
           heldEn:
             'Security for costs ordered against a non-resident plaintiff under CPC ss.416–418 must be proportionate and capped strictly by reference to probable taxed costs under Section 214 rather than acting as a punitive barrier.',
           heldSi:
@@ -1053,7 +1066,7 @@ export async function ensureSeeded() {
           termEn: 'Uberrima Fides',
           termSi: 'පූර්ණ විශ්වාසය හා සත්‍යවාදී හෙළිදරව් කිරීම',
           termTa: 'முழுமையான நன்னம்பிக்கை மற்றும் வெளிப்படுத்தல்',
-          latinRoot: 'Latin — Utmost Good Faith',
+          latinRoot: 'Latin - Utmost Good Faith',
           category: 'Equity & Injunctions',
           definitionEn:
             'Mandatory duty in ex-parte applications (Enjoining Orders, Writs) to disclose every material fact, including facts adverse to the petitioner. Suppression leads to dismissal in limine.',
@@ -1070,7 +1083,7 @@ export async function ensureSeeded() {
           termEn: 'Lis Pendens',
           termSi: 'විභාග වෙමින් පවතින නඩු දැන්වීම',
           termTa: 'நிலுவையிலுள்ள வழக்குப் பதிவு',
-          latinRoot: 'Latin — Suit Pending',
+          latinRoot: 'Latin - Suit Pending',
           category: 'Land & Property',
           definitionEn:
             'Notice registered at the District Land Registry in triplicate upon filing a land Plaint, binding subsequent purchasers to the outcome of the pending title lawsuit.',
@@ -1087,7 +1100,7 @@ export async function ensureSeeded() {
           termEn: 'Ratio Decidendi',
           termSi: 'තීන්දුවේ නීතිමය පදනම',
           termTa: 'தீர்ப்பின் சட்ட அடிப்படை',
-          latinRoot: 'Latin — Reason for Deciding',
+          latinRoot: 'Latin - Reason for Deciding',
           category: 'Appellate & Precedent',
           definitionEn:
             'The binding legal principle established by the court upon the material facts of a case, forming stare decisis precedent for lower courts.',
@@ -1104,7 +1117,7 @@ export async function ensureSeeded() {
           termEn: 'Audi Alteram Partem',
           termSi: 'අනෙක් පාර්ශ්වයටද සවන් දීම',
           termTa: 'எதிர்தரப்பினரையும் கேட்டல்',
-          latinRoot: 'Latin — Hear the Other Side',
+          latinRoot: 'Latin - Hear the Other Side',
           category: 'Public Law & Natural Justice',
           definitionEn:
             'Core pillar of natural justice requiring a public authority or tribunal to give fair notice and an opportunity to be heard before making an adverse order.',
@@ -1138,7 +1151,7 @@ export async function ensureSeeded() {
           termEn: 'Paththiru (Land Title Folio)',
           termSi: 'පත්තිරු (ඉඩම් ලියාපදිංචි පිටපත)',
           termTa: 'பத்திரம் / காணிப் பதிவேட்டுத் தாள்',
-          latinRoot: 'Sinhala Legal Term — Registration of Documents Folio',
+          latinRoot: 'Sinhala Legal Term - Registration of Documents Folio',
           category: 'Land & Conveyancing',
           definitionEn:
             'Certified Land Registry folio sheet recording every deed, mortgage, caveat, and lis pendens affecting a parcel across a 30-year title pedigree.',
@@ -1155,7 +1168,7 @@ export async function ensureSeeded() {
           termEn: 'Pendente Lite',
           termSi: 'නඩුව විභාග වෙමින් පවතින අතරතුර',
           termTa: 'வழக்கு நிலுவையில் உள்ள காலத்தில்',
-          latinRoot: 'Latin — Pending Litigation',
+          latinRoot: 'Latin - Pending Litigation',
           category: 'Family Law',
           definitionEn:
             'Temporary orders granted under CPC s.614 for interim alimony, child maintenance, and legal expenses while a matrimonial divorce action is ongoing.',
@@ -1172,7 +1185,7 @@ export async function ensureSeeded() {
           termEn: 'Certificate of Non-Settlement',
           termSi: 'නොවිසඳුණු සහතිකය',
           termTa: 'தீர்வற்ற சான்றிதழ்',
-          latinRoot: 'Statutory Gate — Mediation Boards Act No. 72 of 1988',
+          latinRoot: 'Statutory Gate - Mediation Boards Act No. 72 of 1988',
           category: 'Pre-Litigation ADR',
           definitionEn:
             'Mandatory certificate issued by the Community Mediation Board (within 60 days civil / 30 days minor offence) required before filing court proceedings for claims <= LKR 1,000,000.',
@@ -1276,7 +1289,7 @@ export async function ensureSeeded() {
           titleSi: 'ලෝක නීති ප්‍රවණතා: ඩිජිටල් සාක්ෂි සත්‍යාපනය සහ ජාත්‍යන්තර ඉලෙක්ට්‍රොනික සාක්ෂි රීති',
           titleTa: 'உலகளாவிய நீதித்துறைப் போக்கு: டிஜிட்டல் சான்று அங்கீகாரம் & எல்லை தாண்டிய மின்-சான்று விதிகள்',
           summaryEn:
-            'Commonwealth and UNCITRAL working groups updated 2026 model authentication rules for electronic affidavits, cloud records, and verified audit logs—aligning with Sri Lanka’s Evidence (Special Provisions) Act No. 14 of 1995.',
+            'Commonwealth and UNCITRAL working groups updated 2026 model authentication rules for electronic affidavits, cloud records, and verified audit logs - aligning with Sri Lanka\'s Evidence (Special Provisions) Act No. 14 of 1995.',
           summarySi:
             'පොදුරාජ්‍ය මණ්ඩලීය සහ UNCITRAL කණ්ඩායම් විසින් ඉලෙක්ට්‍රොනික දිවුරුම් ප්‍රකාශ සහ ඩිජිටල් ලේඛන සඳහා නව ගෝලීය සත්‍යාපන රීති ප්‍රකාශයට පත් කර ඇත.',
           summaryTa:
