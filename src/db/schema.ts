@@ -2,6 +2,7 @@ import { relations } from 'drizzle-orm';
 import {
   bigint,
   boolean,
+  doublePrecision,
   integer,
   jsonb,
   pgTable,
@@ -9,6 +10,58 @@ import {
   text,
   timestamp,
 } from 'drizzle-orm/pg-core';
+
+export interface DistrictOfficeEntry {
+  id: string;
+  district: string;
+  province: string;
+  officeNameEn: string;
+  officeNameSi: string;
+  officeNameTa: string;
+  addressEn: string;
+  addressSi: string;
+  addressTa: string;
+  phone: string;
+  whatsapp?: string;
+  email?: string;
+  hoursEn: string;
+  hoursSi: string;
+  hoursTa: string;
+  lat: number;
+  lng: number;
+  isHeadOffice?: boolean;
+}
+
+export interface PrecedentClaimEntry {
+  id: string;
+  titleEn: string;
+  titleSi: string;
+  titleTa: string;
+  claimPeriodEn: string;
+  claimPeriodSi: string;
+  claimPeriodTa: string;
+  awardedOutcomeEn: string;
+  awardedOutcomeSi: string;
+  awardedOutcomeTa: string;
+  wrongdoerConsequencesEn: string;
+  wrongdoerConsequencesSi: string;
+  wrongdoerConsequencesTa: string;
+}
+
+export interface OfflineGuidesPayload {
+  counterOfficerEn: string;
+  counterOfficerSi: string;
+  counterOfficerTa: string;
+  physicalCounterEn: string[];
+  physicalCounterSi: string[];
+  physicalCounterTa: string[];
+  registeredPostEn: string[];
+  registeredPostSi: string[];
+  registeredPostTa: string[];
+  requiredAnnexuresEn: string[];
+  requiredAnnexuresSi: string[];
+  requiredAnnexuresTa: string[];
+}
 
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
@@ -146,8 +199,12 @@ export const rightsMaps = pgTable('rights_maps', {
   authorityNameTa: text('authority_name_ta').notNull(),
   authorityContact: text('authority_contact').notNull(),
   supportsOnlinePortal: boolean('supports_online_portal').notNull().default(true),
+  onlineChannel: text('online_channel').notNull().default('none'), // 'portal' | 'email' | 'whatsapp' | 'none'
   authorityEmail: text('authority_email').notNull().default(''),
   authorityPortalUrl: text('authority_portal_url').notNull().default(''),
+  authorityWhatsapp: text('authority_whatsapp').notNull().default(''),
+  courtOnly: boolean('court_only').notNull().default(false),
+  supportsMonetaryClaim: boolean('supports_monetary_claim').notNull().default(true),
   deadlineRuleEn: text('deadline_rule_en').notNull(),
   deadlineRuleSi: text('deadline_rule_si').notNull(),
   deadlineRuleTa: text('deadline_rule_ta').notNull(),
@@ -160,7 +217,48 @@ export const rightsMaps = pgTable('rights_maps', {
     .$type<Array<{ id: string; nameEn: string; nameSi: string; nameTa: string; templateType: string }>>()
     .notNull()
     .default([]),
+  districtOfficesJson: jsonb('district_offices_json').$type<DistrictOfficeEntry[]>().notNull().default([]),
+  precedentsJson: jsonb('precedents_json').$type<PrecedentClaimEntry[]>().notNull().default([]),
+  offlineGuidesJson: jsonb('offline_guides_json')
+    .$type<OfflineGuidesPayload>()
+    .notNull()
+    .default({
+      counterOfficerEn: 'Duty Intake Officer',
+      counterOfficerSi: 'රාජකාරි පැමිණිලි භාර නිලධාරි',
+      counterOfficerTa: 'கடமை முறைப்பாட்டு அதிகாரி',
+      physicalCounterEn: [],
+      physicalCounterSi: [],
+      physicalCounterTa: [],
+      registeredPostEn: [],
+      registeredPostSi: [],
+      registeredPostTa: [],
+      requiredAnnexuresEn: [],
+      requiredAnnexuresSi: [],
+      requiredAnnexuresTa: [],
+    }),
   dateChecked: text('date_checked').notNull(),
+});
+
+export const verifiedLegalDirectory = pgTable('verified_legal_directory', {
+  id: serial('id').primaryKey(),
+  slug: text('slug').notNull().unique(),
+  kind: text('kind').notNull().default('attorney'), // 'lac_centre' | 'basl_chamber' | 'attorney'
+  nameEn: text('name_en').notNull(),
+  nameSi: text('name_si').notNull(),
+  nameTa: text('name_ta').notNull(),
+  district: text('district').notNull(),
+  addressEn: text('address_en').notNull(),
+  addressSi: text('address_si').notNull(),
+  addressTa: text('address_ta').notNull(),
+  phone: text('phone').notNull(),
+  email: text('email').notNull().default(''),
+  website: text('website').notNull().default(''),
+  specialtiesEn: jsonb('specialties_en').$type<string[]>().notNull().default([]),
+  specialtiesSi: jsonb('specialties_si').$type<string[]>().notNull().default([]),
+  specialtiesTa: jsonb('specialties_ta').$type<string[]>().notNull().default([]),
+  areaSlugs: jsonb('area_slugs').$type<string[]>().notNull().default([]),
+  lat: doublePrecision('lat').notNull(),
+  lng: doublePrecision('lng').notNull(),
 });
 
 export const legalDictionary = pgTable('legal_dictionary', {
@@ -211,10 +309,24 @@ export const matters = pgTable('matters', {
   activeWindow: integer('active_window').notNull().default(1),
   selectedRoute: text('selected_route').notNull().default('authority'),
   selectedAuthority: text('selected_authority').notNull().default(''),
+  courtOnly: boolean('court_only').notNull().default(false),
   userFactsJson: jsonb('user_facts_json').$type<Record<string, string>>().notNull().default({}),
+  chronologyJson: jsonb('chronology_json')
+    .$type<Array<{ date: string; event: string }>>()
+    .notNull()
+    .default([]),
   documentDraftText: text('document_draft_text').default(''),
   docPackJson: jsonb('doc_pack_json')
-    .$type<Array<{ id: string; title: string; templateType: string; content: string; generatedAt: string }>>()
+    .$type<
+      Array<{
+        id: string;
+        title: string;
+        templateType: string;
+        content: string;
+        generatedAt: string;
+        verified?: boolean;
+      }>
+    >()
     .notNull()
     .default([]),
   documentUnlocked: boolean('document_unlocked').notNull().default(false),
@@ -225,7 +337,9 @@ export const matters = pgTable('matters', {
       portalUsername?: string;
       portalRef?: string;
       authorityEmail?: string;
+      authorityWhatsapp?: string;
       courierMethod?: string;
+      offlineMethod?: 'physical_counter' | 'registered_post' | 'route_to_court';
     }>()
     .notNull()
     .default({}),

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import React, { useEffect, useState } from 'react';
-import { Bell, Briefcase, Clock, LogOut, Menu, Moon, Scale, Sun, X } from 'lucide-react';
+import { Bell, Briefcase, Clock, Menu, Moon, Scale, Sun, X } from 'lucide-react';
 import { AppProvider, useApp } from './contexts/AppContext';
 import { PublicWorkspace, type MatterRecord } from './components/PublicWorkspace';
 import { PremiumShowcaseWorkspace } from './components/PremiumShowcaseWorkspace';
@@ -28,7 +28,6 @@ const NeethiShell: React.FC = () => {
     authError,
     clearAuthError,
     unreadNotificationsCount,
-    signOut,
   } = useApp();
   const t = UI_TEXT[lang];
   const liveClock = useLiveDateTime(lang);
@@ -271,14 +270,6 @@ const NeethiShell: React.FC = () => {
               className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-700 dark:text-zinc-200"
             >
               {theme === 'light' ? <Moon className="h-3.5 w-3.5" /> : <Sun className="h-3.5 w-3.5" />}
-            </button>
-            <button
-              type="button"
-              onClick={signOut}
-              className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2.5 py-1.5 text-xs font-semibold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-900 whitespace-nowrap"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{t.signOut}</span>
             </button>
           </div>
         </div>

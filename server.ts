@@ -27,6 +27,7 @@ import {
   translationJobs,
   userUploads,
   users,
+  verifiedLegalDirectory,
   wrongAnswerFlags,
 } from './src/db/schema.ts';
 import { ensureSeeded } from './src/db/seed.ts';
@@ -45,7 +46,9 @@ import {
   generatePublicDocument,
   generatePublicDocumentPack,
   generateStandaloneDocument,
+  heuristicAreaClassify,
   queryUploadedDocumentRAG,
+  regenerateSinglePublicDoc,
   runPremiumDeskAssist,
   summarizeUploadedDocument,
   translateLegalText,
@@ -116,6 +119,17 @@ const PREMIUM_ADDON_PRICES_LKR: Record<string, number> = {
 
 function cleanDash(value: string): string {
   return value.replace(/\u2014|\u2013/g, '-');
+}
+
+function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return Number((R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))).toFixed(1));
 }
 
 const requirePremium = (req: AuthRequest, res: express.Response, next: express.NextFunction) => {
@@ -440,6 +454,57 @@ app.get('/api/rights-maps', async (_req, res) => {
   }
 });
 
+app.get('/api/public/district-authority', async (req, res) => {
+  try {
+    await initCorpusOnce();
+    const areaSlug = typeof req.query.areaSlug === 'string' ? req.query.areaSlug.trim() : '';
+    const lat = Number(req.query.lat) || 6.9271;
+    const lng = Number(req.query.lng) || 79.8612;
+    const lang = typeof req.query.lang === 'string' && ['en', 'si', 'ta'].includes(req.query.lang) ? req.query.lang : 'en';
+
+    const [areaRow] = areaSlug
+      ? await db.select().from(rightsMaps).where(eq(rightsMaps.areaSlug, areaSlug))
+      : await db.select().from(rightsMaps).limit(1);
+
+    if (!areaRow) {
+      return res.status(404).json({ error: 'Legal area registry not found.' });
+    }
+
+    const rankedOffices = (areaRow.districtOfficesJson || [])
+      .map((o) => ({
+        ...o,
+        officeName: getFieldByLang(o as unknown as Record<string, unknown>, 'officeName', lang),
+        address: getFieldByLang(o as unknown as Record<string, unknown>, 'address', lang),
+        hours: getFieldByLang(o as unknown as Record<string, unknown>, 'hours', lang),
+        distanceKm: haversineKm(lat, lng, o.lat, o.lng),
+      }))
+      .sort((a, b) => a.distanceKm - b.distanceKm);
+
+    const nearestOffice = rankedOffices[0] || null;
+    const headOffice = rankedOffices.find((o) => o.isHeadOffice) || rankedOffices[0] || null;
+
+    const precedents = (areaRow.precedentsJson || []).map((p) => ({
+      ...p,
+      title: getFieldByLang(p as unknown as Record<string, unknown>, 'title', lang),
+      claimPeriod: getFieldByLang(p as unknown as Record<string, unknown>, 'claimPeriod', lang),
+      awardedOutcome: getFieldByLang(p as unknown as Record<string, unknown>, 'awardedOutcome', lang),
+      wrongdoerConsequences: getFieldByLang(p as unknown as Record<string, unknown>, 'wrongdoerConsequences', lang),
+    }));
+
+    res.json({
+      areaSlug: areaRow.areaSlug,
+      nearestOffice,
+      headOffice,
+      allOffices: rankedOffices,
+      precedents,
+      withinDistrictRadius: nearestOffice ? nearestOffice.distanceKm <= 35 : false,
+    });
+  } catch (error) {
+    console.error('/api/public/district-authority error:', error);
+    res.status(500).json({ error: 'Failed to resolve nearest district authority.' });
+  }
+});
+
 app.post('/api/public/ask', optionalAuth, async (req: AuthRequest, res) => {
   try {
     await initCorpusOnce();
@@ -450,7 +515,7 @@ app.post('/api/public/ask', optionalAuth, async (req: AuthRequest, res) => {
       imageBase64,
       imageMimeType,
     } = req.body as {
-      areaSlug: string;
+      areaSlug?: string;
       query: string;
       language?: string;
       imageBase64?: string;
@@ -461,25 +526,31 @@ app.post('/api/public/ask', optionalAuth, async (req: AuthRequest, res) => {
       return res.status(400).json({ error: 'Please describe your legal question clearly.' });
     }
 
-    const [areaRow] = areaSlug
-      ? await db.select().from(rightsMaps).where(eq(rightsMaps.areaSlug, areaSlug))
-      : [];
-    const fallbackAreas = !areaRow ? await db.select().from(rightsMaps).limit(1) : [];
-    const activeArea = areaRow || fallbackAreas[0];
-
-    if (!activeArea) {
+    const allAreas = await db.select().from(rightsMaps).orderBy(rightsMaps.sortOrder);
+    if (!allAreas.length) {
       return res.status(503).json({ error: 'Sri Lankan statutory corpus is still initializing.' });
     }
+
+    const lang = ['en', 'si', 'ta'].includes(language) ? language : 'en';
+    const predictedSlug = areaSlug && allAreas.some((a) => a.areaSlug === areaSlug)
+      ? areaSlug
+      : heuristicAreaClassify(query.trim());
+    const defaultArea = allAreas.find((a) => a.areaSlug === predictedSlug) || allAreas[0];
 
     const lawRows = await db.select().from(primaryLegislation).limit(8);
     const caseRows = await db.select().from(caseReports).limit(6);
 
-    const lang = ['en', 'si', 'ta'].includes(language) ? language : 'en';
-
     const result = await askSecondBrain({
       query: query.trim(),
-      areaTitle: getFieldByLang(activeArea as unknown as Record<string, unknown>, 'name', lang),
+      areaTitle: getFieldByLang(defaultArea as unknown as Record<string, unknown>, 'name', lang),
       language: lang,
+      availableAreas: allAreas.map((a) => ({
+        areaSlug: a.areaSlug,
+        name: a.nameEn,
+        summary: a.summaryEn,
+        courtOnly: a.courtOnly,
+        supportsMonetaryClaim: a.supportsMonetaryClaim,
+      })),
       retrievedLaws: lawRows.map((l) => ({
         title: getFieldByLang(l as unknown as Record<string, unknown>, 'title', lang),
         actNumber: l.actNumber,
@@ -493,15 +564,20 @@ app.post('/api/public/ask', optionalAuth, async (req: AuthRequest, res) => {
         dateChecked: c.dateChecked,
       })),
       rightsMapContext: {
-        summary: getFieldByLang(activeArea as unknown as Record<string, unknown>, 'summary', lang),
-        authorityName: getFieldByLang(activeArea as unknown as Record<string, unknown>, 'authorityName', lang),
-        authorityContact: activeArea.authorityContact,
-        deadlineRule: getFieldByLang(activeArea as unknown as Record<string, unknown>, 'deadlineRule', lang),
-        statutes: activeArea.primaryStatutes,
+        summary: getFieldByLang(defaultArea as unknown as Record<string, unknown>, 'summary', lang),
+        authorityName: getFieldByLang(defaultArea as unknown as Record<string, unknown>, 'authorityName', lang),
+        authorityContact: defaultArea.authorityContact,
+        deadlineRule: getFieldByLang(defaultArea as unknown as Record<string, unknown>, 'deadlineRule', lang),
+        statutes: defaultArea.primaryStatutes,
       },
       imageBase64,
       imageMimeType,
     });
+
+    const resolvedArea =
+      allAreas.find((a) => a.areaSlug === result.detectedAreaSlug) || defaultArea;
+    const isCourtOnly = Boolean(resolvedArea.courtOnly || result.requiresCourtDirectly);
+    const supportsMonetary = Boolean(resolvedArea.supportsMonetaryClaim || result.involvesMonetaryClaim);
 
     if (req.dbUser) {
       await db
@@ -512,9 +588,16 @@ app.post('/api/public/ask', optionalAuth, async (req: AuthRequest, res) => {
 
     res.json({
       ...result,
-      areaSlug: activeArea.areaSlug,
-      authorityContact: activeArea.authorityContact,
-      docTemplates: activeArea.docTemplates,
+      areaSlug: resolvedArea.areaSlug,
+      areaName: getFieldByLang(resolvedArea as unknown as Record<string, unknown>, 'name', lang),
+      courtOnly: isCourtOnly,
+      supportsMonetaryClaim: supportsMonetary,
+      onlineChannel: resolvedArea.onlineChannel,
+      authorityContact: resolvedArea.authorityContact,
+      authorityEmail: resolvedArea.authorityEmail,
+      authorityPortalUrl: resolvedArea.authorityPortalUrl,
+      authorityWhatsapp: resolvedArea.authorityWhatsapp,
+      docTemplates: resolvedArea.docTemplates,
       tokensRemaining: null,
       unlimited: true,
     });
@@ -574,11 +657,13 @@ app.post('/api/matters', requireAuth, async (req: AuthRequest, res) => {
       title,
       enquiryText,
       aiResponseJson,
-      activeWindow = 3,
+      activeWindow = 2,
       selectedRoute = 'authority',
       selectedAuthority = '',
+      courtOnly = false,
       deadlineDate = '',
       userFactsJson = {},
+      chronologyJson = [],
       pathwayMode = 'online',
       authorityAccountJson = {},
     } = req.body as {
@@ -590,8 +675,10 @@ app.post('/api/matters', requireAuth, async (req: AuthRequest, res) => {
       activeWindow?: number;
       selectedRoute?: string;
       selectedAuthority?: string;
+      courtOnly?: boolean;
       deadlineDate?: string;
       userFactsJson?: Record<string, string>;
+      chronologyJson?: Array<{ date: string; event: string }>;
       pathwayMode?: string;
       authorityAccountJson?: Record<string, unknown>;
     };
@@ -605,8 +692,8 @@ app.post('/api/matters', requireAuth, async (req: AuthRequest, res) => {
       {
         id: `ms-${Date.now()}`,
         stage: 'created',
-        label: 'Complaint File Opened',
-        note: `Created under ${areaSlug}`,
+        label: 'Inquiry Logged',
+        note: `Classified under ${areaSlug}`,
         timestamp: new Date().toISOString(),
         source: 'system',
       },
@@ -619,16 +706,20 @@ app.post('/api/matters', requireAuth, async (req: AuthRequest, res) => {
         trackingRef,
         areaSlug,
         language,
-        title: title.trim().slice(0, 160),
-        enquiryText: enquiryText.trim(),
+        title: cleanDash(title.trim().slice(0, 160)),
+        enquiryText: cleanDash(enquiryText.trim()),
         aiResponseJson: aiResponseJson || null,
-        activeWindow: Number(activeWindow) || 3,
-        selectedRoute,
-        selectedAuthority,
-        deadlineDate,
+        activeWindow: Number(activeWindow) || 2,
+        selectedRoute: cleanDash(selectedRoute),
+        selectedAuthority: cleanDash(selectedAuthority),
+        courtOnly: Boolean(courtOnly),
+        deadlineDate: cleanDash(deadlineDate),
         userFactsJson,
-        pathwayMode: pathwayMode === 'offline' ? 'offline' : 'online',
-        authorityAccountJson,
+        chronologyJson: Array.isArray(chronologyJson) ? chronologyJson : [],
+        pathwayMode: courtOnly ? 'offline' : pathwayMode === 'offline' ? 'offline' : 'online',
+        authorityAccountJson: courtOnly
+          ? { ...authorityAccountJson, offlineMethod: 'route_to_court' }
+          : authorityAccountJson,
         milestonesJson: initialMilestone,
         status: 'draft',
       })
@@ -660,9 +751,11 @@ app.patch('/api/matters/:id', requireAuth, async (req: AuthRequest, res) => {
       outcomeNotes,
       selectedRoute,
       selectedAuthority,
+      courtOnly,
       deadlineDate,
       activeWindow,
       userFactsJson,
+      chronologyJson,
       docPackJson,
       documentDraftText,
       pathwayMode,
@@ -675,10 +768,19 @@ app.patch('/api/matters/:id', requireAuth, async (req: AuthRequest, res) => {
       outcomeNotes?: string;
       selectedRoute?: string;
       selectedAuthority?: string;
+      courtOnly?: boolean;
       deadlineDate?: string;
       activeWindow?: number;
       userFactsJson?: Record<string, string>;
-      docPackJson?: Array<{ id: string; title: string; templateType: string; content: string; generatedAt: string }>;
+      chronologyJson?: Array<{ date: string; event: string }>;
+      docPackJson?: Array<{
+        id: string;
+        title: string;
+        templateType: string;
+        content: string;
+        generatedAt: string;
+        verified?: boolean;
+      }>;
       documentDraftText?: string;
       pathwayMode?: 'online' | 'offline';
       authorityAccountJson?: {
@@ -686,7 +788,9 @@ app.patch('/api/matters/:id', requireAuth, async (req: AuthRequest, res) => {
         portalUsername?: string;
         portalRef?: string;
         authorityEmail?: string;
+        authorityWhatsapp?: string;
         courierMethod?: string;
+        offlineMethod?: 'physical_counter' | 'registered_post' | 'route_to_court';
       };
       milestonesJson?: Array<{ id: string; stage: string; label: string; note: string; timestamp: string; source: string }>;
     };
@@ -719,14 +823,16 @@ app.patch('/api/matters/:id', requireAuth, async (req: AuthRequest, res) => {
         ...(typeof sentConfirmed === 'boolean' ? { sentConfirmed } : {}),
         ...(typeof sentChannel === 'string' ? { sentChannel } : {}),
         ...(typeof status === 'string' ? { status } : {}),
-        ...(typeof outcomeNotes === 'string' ? { outcomeNotes } : {}),
-        ...(typeof selectedRoute === 'string' ? { selectedRoute } : {}),
-        ...(typeof selectedAuthority === 'string' ? { selectedAuthority } : {}),
-        ...(typeof deadlineDate === 'string' ? { deadlineDate } : {}),
+        ...(typeof outcomeNotes === 'string' ? { outcomeNotes: cleanDash(outcomeNotes) } : {}),
+        ...(typeof selectedRoute === 'string' ? { selectedRoute: cleanDash(selectedRoute) } : {}),
+        ...(typeof selectedAuthority === 'string' ? { selectedAuthority: cleanDash(selectedAuthority) } : {}),
+        ...(typeof courtOnly === 'boolean' ? { courtOnly } : {}),
+        ...(typeof deadlineDate === 'string' ? { deadlineDate: cleanDash(deadlineDate) } : {}),
         ...(typeof activeWindow === 'number' ? { activeWindow } : {}),
         ...(userFactsJson ? { userFactsJson } : {}),
+        ...(Array.isArray(chronologyJson) ? { chronologyJson } : {}),
         ...(docPackJson ? { docPackJson } : {}),
-        ...(typeof documentDraftText === 'string' ? { documentDraftText } : {}),
+        ...(typeof documentDraftText === 'string' ? { documentDraftText: cleanDash(documentDraftText) } : {}),
         ...(pathwayMode ? { pathwayMode } : {}),
         ...(authorityAccountJson ? { authorityAccountJson } : {}),
         milestonesJson: nextMilestones,
@@ -739,6 +845,167 @@ app.patch('/api/matters/:id', requireAuth, async (req: AuthRequest, res) => {
   } catch (error) {
     console.error('PATCH /api/matters/:id error:', error);
     res.status(500).json({ error: 'Failed to update matter.' });
+  }
+});
+
+app.post('/api/public/matters/:id/end-action', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const matterId = parsePositiveIntId(req.params.id);
+    if (!matterId) return res.status(400).json({ error: 'Invalid matter ID.' });
+    const uid = req.user!.uid;
+
+    const [existing] = await db
+      .select()
+      .from(matters)
+      .where(and(eq(matters.id, matterId), eq(matters.userUid, uid)));
+    if (!existing) return res.status(404).json({ error: 'Matter not found.' });
+
+    const nextMilestones = [
+      ...(existing.milestonesJson || []),
+      {
+        id: `ms-${Date.now()}`,
+        stage: 'info_completed',
+        label: 'Legal Information Inquiry Completed',
+        note: 'Reviewed statutory rights under Legality and concluded inquiry without filing a claim.',
+        timestamp: new Date().toISOString(),
+        source: 'user',
+      },
+    ];
+
+    const [updated] = await db
+      .update(matters)
+      .set({
+        status: 'info_completed',
+        activeWindow: 2,
+        milestonesJson: nextMilestones,
+        completedAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .where(and(eq(matters.id, matterId), eq(matters.userUid, uid)))
+      .returning();
+
+    await db.insert(notifications).values({
+      userUid: uid,
+      matterId,
+      title: `${existing.trackingRef} - Inquiry Saved`,
+      body: 'Your legal rights analysis has been saved under Complaint History.',
+      kind: 'info_completed',
+    });
+
+    res.json(updated);
+  } catch (error) {
+    console.error('POST end-action error:', error);
+    res.status(500).json({ error: 'Failed to save completed inquiry.' });
+  }
+});
+
+app.post('/api/public/matters/:id/verify-doc', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const matterId = parsePositiveIntId(req.params.id);
+    if (!matterId) return res.status(400).json({ error: 'Invalid matter ID.' });
+    const uid = req.user!.uid;
+    const { docId, verified } = req.body as { docId?: string; verified?: boolean };
+
+    const [existing] = await db
+      .select()
+      .from(matters)
+      .where(and(eq(matters.id, matterId), eq(matters.userUid, uid)));
+    if (!existing) return res.status(404).json({ error: 'Matter not found.' });
+
+    const nextDocs = (existing.docPackJson || []).map((doc) =>
+      doc.id === docId ? { ...doc, verified: Boolean(verified) } : doc
+    );
+
+    const [updated] = await db
+      .update(matters)
+      .set({
+        docPackJson: nextDocs,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(matters.id, matterId), eq(matters.userUid, uid)))
+      .returning();
+
+    res.json(updated);
+  } catch (error) {
+    console.error('POST verify-doc error:', error);
+    res.status(500).json({ error: 'Failed to update document verification.' });
+  }
+});
+
+app.post('/api/public/matters/:id/regenerate-doc', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const matterId = parsePositiveIntId(req.params.id);
+    if (!matterId) return res.status(400).json({ error: 'Invalid matter ID.' });
+    const uid = req.user!.uid;
+    const { docId, instruction, language = 'en' } = req.body as {
+      docId?: string;
+      instruction?: string;
+      language?: string;
+    };
+
+    if (!docId || !instruction?.trim()) {
+      return res.status(400).json({ error: 'Document ID and correction details are required.' });
+    }
+
+    const [existing] = await db
+      .select()
+      .from(matters)
+      .where(and(eq(matters.id, matterId), eq(matters.userUid, uid)));
+    if (!existing) return res.status(404).json({ error: 'Matter not found.' });
+    if (!existing.documentUnlocked) {
+      return res.status(403).json({ error: 'Unlock the document pack first before requesting revisions.' });
+    }
+
+    const targetDoc = (existing.docPackJson || []).find((d) => d.id === docId);
+    if (!targetDoc) return res.status(404).json({ error: 'Document not found in pack.' });
+
+    const [areaRow] = await db.select().from(rightsMaps).where(eq(rightsMaps.areaSlug, existing.areaSlug));
+    const revisedContent = await regenerateSinglePublicDoc({
+      language,
+      areaName: areaRow ? getFieldByLang(areaRow as unknown as Record<string, unknown>, 'name', language) : existing.areaSlug,
+      authorityName: areaRow
+        ? getFieldByLang(areaRow as unknown as Record<string, unknown>, 'authorityName', language)
+        : existing.selectedAuthority || 'Competent Authority',
+      docTitle: targetDoc.title,
+      existingContent: targetDoc.content,
+      correctionInstruction: instruction.trim(),
+      verifiedStatutes: areaRow?.primaryStatutes || ['Constitution of Sri Lanka'],
+    });
+
+    const nowIso = new Date().toISOString();
+    const nextDocs = (existing.docPackJson || []).map((d) =>
+      d.id === docId ? { ...d, content: revisedContent, generatedAt: nowIso, verified: false } : d
+    );
+    const primaryDraftText = nextDocs.map((d) => `=== ${d.title} ===\n\n${d.content}`).join('\n\n\n');
+    const nextMilestones = [
+      ...(existing.milestonesJson || []),
+      {
+        id: `ms-${Date.now()}`,
+        stage: 'doc_revised',
+        label: `Document Revised (LKR 0) - ${targetDoc.title}`,
+        note: instruction.trim().slice(0, 160),
+        timestamp: nowIso,
+        source: 'user',
+      },
+    ];
+
+    const [updated] = await db
+      .update(matters)
+      .set({
+        docPackJson: nextDocs,
+        documentDraftText: primaryDraftText,
+        milestonesJson: nextMilestones,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(matters.id, matterId), eq(matters.userUid, uid)))
+      .returning();
+
+    res.json({ matter: updated, revisedDocId: docId });
+  } catch (error) {
+    console.error('POST regenerate-doc error:', error);
+    res.status(geminiErrorStatus(error)).json({
+      error: error instanceof Error ? error.message : 'Unable to revise document.',
+    });
   }
 });
 
@@ -843,6 +1110,11 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
     if (matterId && !existingMatter) {
       return res.status(404).json({ error: 'Complaint record not found.' });
     }
+    if (existingMatter?.courtOnly) {
+      return res.status(400).json({
+        error: 'Court-only matters bypass administrative document packs and fees. Proceed directly to Route to Court.',
+      });
+    }
 
     const alreadyUnlocked = Boolean(existingMatter?.documentUnlocked);
     const gatewayRef = alreadyUnlocked
@@ -883,6 +1155,9 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
         templateType: t.templateType,
       }));
 
+      const chronologyInput = (req.body as { chronology?: Array<{ date: string; event: string }> }).chronology ||
+        existingMatter?.chronologyJson || [];
+
       const factsPayload = userFacts || {
         complainantName: req.dbUser?.displayName || 'Complainant',
         complainantAddress: 'Sri Lanka',
@@ -903,6 +1178,7 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
           : 'Competent Authority',
         templates: areaTemplates,
         userFacts: factsPayload,
+        chronology: Array.isArray(chronologyInput) ? chronologyInput : [],
         verifiedStatutes: areaRow?.primaryStatutes || ['Constitution of Sri Lanka'],
       });
 
@@ -916,9 +1192,9 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
             id: `ms-${Date.now()}`,
             stage: 'docs_unlocked',
             label: alreadyUnlocked
-              ? 'Complaint Document Pack Regenerated (Covered by LKR 500 Unlock)'
-              : 'LKR 500 Fixed Fee Paid · Full Document Pack Unlocked',
-            note: `${docPack.length} tailored documents ready for download and filing.`,
+              ? 'Complaint Document Pack Regenerated (LKR 0)'
+              : 'LKR 500 Paid - Full Document Pack Ready for Verification',
+            note: `${docPack.length} official documents prepared in Step 5.`,
             timestamp: new Date().toISOString(),
             source: 'system',
           },
@@ -931,8 +1207,9 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
             docPackJson: docPack,
             documentUnlocked: true,
             userFactsJson: factsPayload as unknown as Record<string, string>,
+            chronologyJson: Array.isArray(chronologyInput) ? chronologyInput : existingMatter.chronologyJson,
             status: existingMatter.status === 'draft' ? 'paid' : existingMatter.status,
-            activeWindow: Math.max(existingMatter.activeWindow || 5, 5),
+            activeWindow: 5,
             milestonesJson: nextMilestones,
             updatedAt: new Date(),
           })
@@ -943,8 +1220,8 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
         await db.insert(notifications).values({
           userUid: uid,
           matterId: existingMatter.id,
-          title: `${existingMatter.trackingRef} Document Pack Ready`,
-          body: `${docPack.length} documents unlocked for this complaint. No extra charge for regenerating documents on this same complaint.`,
+          title: `${existingMatter.trackingRef} - Document Pack Ready`,
+          body: `${docPack.length} documents generated. Verify every document in Step 5 before PDF download or filing.`,
           kind: 'payment_unlock',
         });
       }
@@ -1190,6 +1467,93 @@ app.post('/api/public/matters/:id/dispatch-email', requireAuth, async (req: Auth
   }
 });
 
+app.post('/api/public/matters/:id/dispatch-channel', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const matterId = parsePositiveIntId(req.params.id);
+    if (!matterId) return res.status(400).json({ error: 'Invalid matter ID.' });
+    const uid = req.user!.uid;
+
+    const [matter] = await db
+      .select()
+      .from(matters)
+      .where(and(eq(matters.id, matterId), eq(matters.userUid, uid)));
+    if (!matter) return res.status(404).json({ error: 'Complaint record not found.' });
+
+    const {
+      confirmed,
+      channel,
+      portalUrl = '',
+      portalUsername = '',
+      portalRef = '',
+      authorityWhatsapp = '',
+      note = '',
+    } = req.body as {
+      confirmed?: boolean;
+      channel: 'portal' | 'whatsapp';
+      portalUrl?: string;
+      portalUsername?: string;
+      portalRef?: string;
+      authorityWhatsapp?: string;
+      note?: string;
+    };
+
+    if (!confirmed) {
+      return res.status(400).json({ error: 'Explicit Proceed confirmation is required before logging dispatch.' });
+    }
+
+    const label =
+      channel === 'whatsapp'
+        ? `Dispatched via Official Authority WhatsApp (${authorityWhatsapp || 'Authority Desk'})`
+        : `Filed via Official Authority Portal${portalRef ? ` (Ref: ${portalRef})` : ''}`;
+
+    const nextMilestones = [
+      ...(matter.milestonesJson || []),
+      {
+        id: `ms-${Date.now()}`,
+        stage: 'sent',
+        label,
+        note: cleanDash(note.trim() || `Confirmed proceeding via ${channel.toUpperCase()} channel.`),
+        timestamp: new Date().toISOString(),
+        source: channel,
+      },
+    ];
+
+    const [updated] = await db
+      .update(matters)
+      .set({
+        pathwayMode: 'online',
+        sentConfirmed: true,
+        sentChannel: channel,
+        authorityAccountJson: {
+          ...(matter.authorityAccountJson || {}),
+          portalUrl: portalUrl || matter.authorityAccountJson?.portalUrl || '',
+          portalUsername: portalUsername || matter.authorityAccountJson?.portalUsername || '',
+          portalRef: portalRef || matter.authorityAccountJson?.portalRef || '',
+          authorityWhatsapp: authorityWhatsapp || matter.authorityAccountJson?.authorityWhatsapp || '',
+        },
+        milestonesJson: nextMilestones,
+        status: 'sent',
+        activeWindow: 7,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(matters.id, matterId), eq(matters.userUid, uid)))
+      .returning();
+
+    await db.insert(notifications).values({
+      userUid: uid,
+      matterId,
+      title: `${matter.trackingRef} - ${channel === 'whatsapp' ? 'WhatsApp' : 'Portal'} Dispatch Logged`,
+      body: cleanDash(label),
+      kind: 'dispatch',
+    });
+
+    res.json({ dispatched: true, matter: updated });
+  } catch (error) {
+    console.error('POST dispatch-channel error:', error);
+    res.status(500).json({ error: 'Failed to log portal or WhatsApp dispatch.' });
+  }
+});
+
 app.post('/api/public/matters/:id/check-gmail-replies', requireAuth, async (req: AuthRequest, res) => {
   try {
     const matterId = parsePositiveIntId(req.params.id);
@@ -1404,126 +1768,53 @@ app.post('/api/public/matters/:id/complete', requireAuth, async (req: AuthReques
 });
 
 app.get('/api/public/lawyers-nearby', async (req, res) => {
-  const lat = Number(req.query.lat) || 6.9271;
-  const lng = Number(req.query.lng) || 79.8612;
-  const radius = Math.min(25000, Math.max(1000, Number(req.query.radius) || 8000));
-  const area = typeof req.query.area === 'string' ? req.query.area.trim() : '';
-
-  const fallbackDirectory = [
-    {
-      id: 'lac-colombo',
-      name: 'Legal Aid Commission of Sri Lanka (Headquarters)',
-      address: '129 Hulftsdorp Street, Colombo 12',
-      lat: 6.9355,
-      lng: 79.8618,
-      phone: '+94 11 243 3618',
-      website: 'https://www.legalaid.gov.lk/',
-      source: 'verified_public_directory',
-    },
-    {
-      id: 'basl-hulftsdorp',
-      name: 'Bar Association of Sri Lanka (BASL) Registry',
-      address: '153 Mihindu Mawatha, Colombo 12',
-      lat: 6.9369,
-      lng: 79.8626,
-      phone: '+94 11 244 7134',
-      website: 'https://www.basl.lk/',
-      source: 'verified_public_directory',
-    },
-    {
-      id: 'lac-kandy',
-      name: 'Legal Aid Commission - Kandy Regional Centre',
-      address: 'Court Complex, Yatinuwara Veediya, Kandy',
-      lat: 7.2921,
-      lng: 80.635,
-      phone: '+94 81 223 4821',
-      website: 'https://www.legalaid.gov.lk/',
-      source: 'verified_public_directory',
-    },
-    {
-      id: 'lac-galle',
-      name: 'Legal Aid Commission - Galle Regional Centre',
-      address: 'Fort Court Complex, Galle',
-      lat: 6.0282,
-      lng: 80.217,
-      phone: '+94 91 224 6732',
-      website: 'https://www.legalaid.gov.lk/',
-      source: 'verified_public_directory',
-    },
-  ];
-
-  const mapsKey = process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || '';
-  if (!mapsKey) {
-    return res.json({ places: fallbackDirectory, source: 'directory' });
-  }
-
   try {
-    const placesRes = await fetch('https://places.googleapis.com/v1/places:searchText', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Goog-Api-Key': mapsKey,
-        'X-Goog-FieldMask':
-          'places.id,places.displayName,places.formattedAddress,places.location,places.nationalPhoneNumber,places.websiteUri,places.rating,places.userRatingCount',
-      },
-      body: JSON.stringify({
-        textQuery: area ? `Attorney at Law ${area} legal aid Sri Lanka` : 'Attorney at Law Legal Aid Sri Lanka',
-        locationBias: {
-          circle: {
-            center: { latitude: lat, longitude: lng },
-            radius,
-          },
-        },
-        maxResultCount: 10,
-      }),
-    });
+    await initCorpusOnce();
+    const lat = Number(req.query.lat) || 6.9271;
+    const lng = Number(req.query.lng) || 79.8612;
+    const areaSlug = typeof req.query.areaSlug === 'string' ? req.query.areaSlug.trim() : '';
+    const lang = typeof req.query.lang === 'string' && ['en', 'si', 'ta'].includes(req.query.lang) ? req.query.lang : 'en';
 
-    const data = (await placesRes.json().catch(() => ({}))) as {
-      places?: Array<{
-        id?: string;
-        displayName?: { text?: string };
-        formattedAddress?: string;
-        location?: { latitude?: number; longitude?: number };
-        nationalPhoneNumber?: string;
-        websiteUri?: string;
-        rating?: number;
-      }>;
-      error?: { status?: string; message?: string; code?: number };
-    };
-
-    if (
-      placesRes.status === 429 ||
-      data.error?.status === 'RESOURCE_EXHAUSTED' ||
-      data.error?.message?.toLowerCase().includes('quota')
-    ) {
-      return res.status(429).json({
-        error: data.error?.message || 'Google Maps Places quota exceeded.',
-        code: 'GMP_QUOTA_EXCEEDED',
+    const rows = await db.select().from(verifiedLegalDirectory);
+    const ranked = rows
+      .map((row) => {
+        const distanceKm = haversineKm(lat, lng, row.lat, row.lng);
+        const specialtyMatch = areaSlug ? row.areaSlugs.includes(areaSlug) : false;
+        const specs =
+          lang === 'si'
+            ? row.specialtiesSi
+            : lang === 'ta'
+              ? row.specialtiesTa
+              : row.specialtiesEn;
+        return {
+          id: row.slug,
+          kind: row.kind,
+          name: getFieldByLang(row as unknown as Record<string, unknown>, 'name', lang),
+          district: row.district,
+          address: getFieldByLang(row as unknown as Record<string, unknown>, 'address', lang),
+          phone: row.phone,
+          email: row.email,
+          website: row.website,
+          specialties: specs,
+          specialtyMatch,
+          lat: row.lat,
+          lng: row.lng,
+          distanceKm,
+          source: 'verified_basl_lac_registry',
+        };
+      })
+      .sort((a, b) => {
+        if (a.specialtyMatch !== b.specialtyMatch) return a.specialtyMatch ? -1 : 1;
+        return a.distanceKm - b.distanceKm;
       });
-    }
 
-    if (!placesRes.ok || !Array.isArray(data.places) || data.places.length === 0) {
-      return res.json({ places: fallbackDirectory, source: 'directory' });
-    }
-
-    const normalized = data.places
-      .filter((p) => p.location?.latitude && p.location?.longitude)
-      .map((p, idx) => ({
-        id: p.id || `place-${idx}`,
-        name: p.displayName?.text || 'Enrolled Attorney / Legal Office',
-        address: p.formattedAddress || 'Sri Lanka',
-        lat: p.location!.latitude!,
-        lng: p.location!.longitude!,
-        phone: p.nationalPhoneNumber || '',
-        website: p.websiteUri || '',
-        rating: p.rating || null,
-        source: 'google_places',
-      }));
-
-    res.json({ places: normalized.length ? normalized : fallbackDirectory, source: 'google_places' });
+    res.json({
+      places: ranked,
+      source: 'verified_basl_lac_registry',
+    });
   } catch (err) {
     console.error('lawyers-nearby error:', err);
-    res.json({ places: fallbackDirectory, source: 'directory' });
+    res.status(500).json({ error: 'Unable to load verified BASL & Legal Aid directory.' });
   }
 });
 

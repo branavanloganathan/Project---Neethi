@@ -436,7 +436,7 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
                     >
                       <div className="min-w-0">
                         <div className="text-[11px] font-mono text-zinc-500">
-                          {m.trackingRef} · Step 0{m.activeWindow || 3} · {m.status.toUpperCase()}
+                          {m.trackingRef} · Step 0{m.activeWindow || 2} · {m.status.toUpperCase()}
                         </div>
                         <div className="text-xs font-bold truncate mt-0.5">{m.title}</div>
                         <div className="text-[11px] text-zinc-500">
@@ -465,7 +465,7 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
                 <h3 className="text-sm font-bold">{t.menuDownloads}</h3>
                 {matters.filter((m) => m.documentUnlocked || (m.docPackJson && m.docPackJson.length > 0)).length === 0 ? (
                   <p className="text-xs text-zinc-500">
-                    Unlocked official PDF documents appear here after completing Step 5 for a complaint.
+                    Unlocked official PDF documents appear here after completing Step 4 for a complaint.
                   </p>
                 ) : (
                   matters

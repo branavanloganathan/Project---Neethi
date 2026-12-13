@@ -8,7 +8,9 @@ import {
   legislationProvisions,
   primaryLegislation,
   rightsMaps,
+  verifiedLegalDirectory,
 } from './schema.ts';
+import { AREA_CHANNEL_METADATA, VERIFIED_LEGAL_DIRECTORY_SEED } from './publicRegistrySeed.ts';
 
 const CHECKED_DATE = '2026-12-08';
 
@@ -22,11 +24,62 @@ async function sanitizeExistingSeedEmDashes() {
   }
 }
 
+async function syncPublicRegistryAndDirectory() {
+  for (const [slug, meta] of Object.entries(AREA_CHANNEL_METADATA)) {
+    await db
+      .update(rightsMaps)
+      .set({
+        onlineChannel: meta.onlineChannel,
+        ...(meta.authorityEmail !== undefined ? { authorityEmail: meta.authorityEmail } : {}),
+        ...(meta.authorityPortalUrl !== undefined ? { authorityPortalUrl: meta.authorityPortalUrl } : {}),
+        authorityWhatsapp: meta.authorityWhatsapp || '',
+        courtOnly: meta.courtOnly,
+        supportsMonetaryClaim: meta.supportsMonetaryClaim,
+        districtOfficesJson: meta.districtOfficesJson,
+        precedentsJson: meta.precedentsJson,
+        offlineGuidesJson: meta.offlineGuidesJson,
+      })
+      .where(eq(rightsMaps.areaSlug, slug));
+  }
+
+  for (const entry of VERIFIED_LEGAL_DIRECTORY_SEED) {
+    await db
+      .insert(verifiedLegalDirectory)
+      .values(entry)
+      .onConflictDoUpdate({
+        target: verifiedLegalDirectory.slug,
+        set: {
+          kind: entry.kind,
+          nameEn: entry.nameEn,
+          nameSi: entry.nameSi,
+          nameTa: entry.nameTa,
+          district: entry.district,
+          addressEn: entry.addressEn,
+          addressSi: entry.addressSi,
+          addressTa: entry.addressTa,
+          phone: entry.phone,
+          email: entry.email,
+          website: entry.website,
+          specialtiesEn: entry.specialtiesEn,
+          specialtiesSi: entry.specialtiesSi,
+          specialtiesTa: entry.specialtiesTa,
+          areaSlugs: entry.areaSlugs,
+          lat: entry.lat,
+          lng: entry.lng,
+        },
+      });
+  }
+}
+
 export async function ensureSeeded() {
   try {
     const [{ value: rightsCount }] = await db.select({ value: count() }).from(rightsMaps);
+    const [{ value: dirCount }] = await db.select({ value: count() }).from(verifiedLegalDirectory);
     const [sampleRight] = await db
-      .select({ url: rightsMaps.authorityPortalUrl })
+      .select({
+        url: rightsMaps.authorityPortalUrl,
+        channel: rightsMaps.onlineChannel,
+      })
       .from(rightsMaps)
       .where(eq(rightsMaps.areaSlug, 'consumer-affairs'));
     const [globalNews] = await db
@@ -36,6 +89,9 @@ export async function ensureSeeded() {
 
     if (rightsCount >= 12 && sampleRight?.url && globalNews) {
       await sanitizeExistingSeedEmDashes();
+      if (dirCount < VERIFIED_LEGAL_DIRECTORY_SEED.length || sampleRight.channel !== 'whatsapp') {
+        await syncPublicRegistryAndDirectory();
+      }
       return;
     }
 
@@ -1043,20 +1099,28 @@ export async function ensureSeeded() {
     ];
 
     for (const area of areas) {
+      const meta = AREA_CHANNEL_METADATA[area.areaSlug];
       await db
         .insert(rightsMaps)
-        .values({ ...area, dateChecked: CHECKED_DATE })
+        .values({
+          ...area,
+          ...(meta || {}),
+          dateChecked: CHECKED_DATE,
+        })
         .onConflictDoUpdate({
           target: rightsMaps.areaSlug,
           set: {
             supportsOnlinePortal: area.supportsOnlinePortal,
-            authorityEmail: area.authorityEmail,
-            authorityPortalUrl: area.authorityPortalUrl,
+            authorityEmail: meta?.authorityEmail ?? area.authorityEmail,
+            authorityPortalUrl: meta?.authorityPortalUrl ?? area.authorityPortalUrl,
+            ...(meta || {}),
             faqs: area.faqs,
             docTemplates: area.docTemplates,
           },
         });
     }
+
+    await syncPublicRegistryAndDirectory();
 
     // 6. Trilingual Legal Dictionary
     await db

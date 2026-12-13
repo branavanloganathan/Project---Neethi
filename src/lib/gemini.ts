@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { GenerateContentParameters, GenerateContentResponse, GoogleGenAI, Type } from '@google/genai';
+import { GenerateContentParameters, GenerateContentResponse, GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 export const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -11,7 +11,8 @@ export const ai = new GoogleGenAI({
 });
 
 const MODEL_NAME = 'gemini-4-hydrogen';
-const FALLBACK_MODEL_NAME = 'gemini-3.1-flash-lite';
+const FAST_MODEL_NAME = 'gemini-3.5-flash-lite';
+const FALLBACK_MODEL_NAME = 'gemini-3.5-flash-lite';
 
 function languageLabel(lang: string): string {
   if (lang === 'si') return 'Sinhala (සිංහල)';
@@ -108,10 +109,39 @@ function safeParseJsonObject<T>(rawText: string | undefined): T {
   return JSON.parse(cleaned || '{}') as T;
 }
 
+export function heuristicAreaClassify(query: string): string {
+  const q = query.toLowerCase();
+  const rules: Array<[string, RegExp]> = [
+    ['labor-laws', /(salary|wage|epf|etf|gratuity|terminat|dismiss|employer|worker|employee|overtime|labour|labor|වැටුප්|සේවය|කම්කරු|சம்பளம்|பணிநீக்கம்|தொழில்)/],
+    ['consumer-affairs', /(warranty|defect|refund|shop|seller|product|appliance|overcharg|expired|caa|consumer|භාණ්ඩ|වගකීම්|පාරිභෝගික|பொருள்|உத்தரவாதம்|நுகர்வோர்)/],
+    ['arrest-detention', /(arrest|detain|custody|bail|remand|24 hour|police custody|b-report|අත්අඩංගු|ඇප|රඳවා|கைது|பிணை|தடுப்பு)/],
+    ['fundamental-rights', /(fundamental right|art\.?\s*126|art\.?\s*11|art\.?\s*12|supreme court|executive action|මූලික අයිතිවාසිකම්|ශ්‍රේෂ්ඨාධිකරණ|அடிப்படை உரிமை)/],
+    ['human-rights', /(hrcsl|human rights commission|torture|harass|public officer|මානව හිමිකම්|மனித உரிமை)/],
+    ['family-laws', /(divorce|maintenance|alimony|domestic violence|pdva|custody|wife|husband|child support|quazi|දික්කසාද|නඩත්තු|ගෘහස්ථ|පවුල්|விவாகரத்து|பராமரிப்பு|குடும்ப)/],
+    ['land-laws', /(land|deed|boundary|encroach|tenant|landlord|evict|rent|lease|partition|paththiru|ඉඩම්|ඔප්පු|කුලී|මායිම්|காணி|உறுதி|வாடகை|எல்லை)/],
+    ['road-traffic', /(traffic|accident|spot fine|driving licence|license|vehicle|collision|motor|රථවාහන|අනතුරු|රියදුරු|வாகன|விபத்து|போக்குவரத்து)/],
+    ['financial-matters', /(loan|cheque|check|bank|leasing|microfinance|credit|debt|ombudsman|ණය|චෙක්පත්|බැංකු|මූල්‍ය|கடன்|காசோலை|வங்கி|நிதி)/],
+    ['everyday-offences', /(cyber|online scam|whatsapp|hacked|phishing|impersonat|noise|nuisance|slcert|සයිබර්|මාර්ගගත|சைபர்|இணைய|மோசடி)/],
+    ['minor-crimes', /(mediation board|threat|insult|trespass|simple hurt|neighbour dispute|සමථ|තර්ජන|සුළු|சமரச|மிரட்டல்|சிறு)/],
+    ['civil-laws', /(contract|breach|damages|defamation|agreement|small claims|ගිවිසුම්|සිවිල්|අලාභ|ஒப்பந்த|குடியியல்|நஷ்டஈடு)/],
+  ];
+  for (const [slug, regex] of rules) {
+    if (regex.test(q)) return slug;
+  }
+  return 'civil-laws';
+}
+
 export async function askSecondBrain(params: {
   query: string;
-  areaTitle: string;
+  areaTitle?: string;
   language: string;
+  availableAreas?: Array<{
+    areaSlug: string;
+    name: string;
+    summary: string;
+    courtOnly: boolean;
+    supportsMonetaryClaim: boolean;
+  }>;
   retrievedLaws: Array<{ title: string; actNumber: string; summary: string; dateChecked: string }>;
   retrievedCases: Array<{ citation: string; caseName: string; held: string; dateChecked: string }>;
   rightsMapContext: {
@@ -126,27 +156,33 @@ export async function askSecondBrain(params: {
 }) {
   const targetLang = languageLabel(params.language);
 
-  const systemInstruction = `You are a Sri Lankan Legal Information Assistant.
-STRICT COMPLIANCE RULES:
+  const areaDirectory = params.availableAreas?.length
+    ? `\nVALID SRI LANKAN LEGAL AREA SLUGS:\n${params.availableAreas
+        .map((a) => `- ${a.areaSlug}: ${a.name} (${a.summary}) [courtOnly=${a.courtOnly}, monetary=${a.supportsMonetaryClaim}]`)
+        .join('\n')}`
+    : '';
+
+  const systemInstruction = `You are a fast, accurate Sri Lankan Legal Information Assistant.
+RULES:
 1. Respond ENTIRELY in ${targetLang}.
-2. Follow "Source or Silence": ONLY cite Sri Lankan statutes, provisions, authorities, deadlines, and case citations present in the VERIFIED CORPUS provided below. If the verified corpus does not cover the user's factual scenario, set sourceVerified=false and direct the user to the Legal Aid Commission of Sri Lanka or an enrolled Attorney-at-Law.
-3. Keep the tone plain, clear, calm, and structured.
-4. Always state clearly in disclaimer that this is "Legal information, not legal advice".
-5. Never comment on live sub judice trials or real sitting judges.
-6. If land deeds, wills, or powers of attorney are involved, remind the user of Electronic Transactions Act No. 19 of 2006 s.23 exclusions requiring paper/notarial attestation.
+2. Classify the user's question into the single best matching "detectedAreaSlug" from VALID SRI LANKAN LEGAL AREA SLUGS.
+3. Follow "Source or Silence": ONLY cite statutes and case citations from the VERIFIED CORPUS below.
+4. Set "requiresCourtDirectly" = true ONLY when the issue strictly requires Court filing without an administrative complaint (e.g., Arrest/Bail, Supreme Court Fundamental Rights Art. 126, Divorce/PDVA/Maintenance, Land Title/Partition/Eviction, Urgent District Court Injunction).
+5. Set "involvesMonetaryClaim" = true when compensation, refund, unpaid salary/gratuity, loan/cheque recovery, or property damages apply.
+6. Provide concise, plain, accurate guidance and state clearly in disclaimer: "Legal information, not legal advice".
 7. NEVER use em-dash "—"; always use hyphen "-".`;
 
-  const corpusText = `
-VERIFIED RIGHTS MAP (${params.areaTitle}):
+  const corpusText = `${areaDirectory}
+DEFAULT AREA CONTEXT (${params.areaTitle || 'General'}):
 Summary: ${params.rightsMapContext.summary}
 Primary Authority: ${params.rightsMapContext.authorityName} (${params.rightsMapContext.authorityContact})
 Deadline Rule: ${params.rightsMapContext.deadlineRule}
-Primary Statutes: ${params.rightsMapContext.statutes.join('; ')}
+Statutes: ${params.rightsMapContext.statutes.join('; ')}
 
-VERIFIED STATUTES FROM DATABASE:
+VERIFIED STATUTES:
 ${params.retrievedLaws.map((l) => `- ${l.actNumber}: ${l.title} - ${l.summary} [Checked: ${l.dateChecked}]`).join('\n')}
 
-VERIFIED CASE REPORTS FROM DATABASE:
+VERIFIED CASES:
 ${params.retrievedCases.map((c) => `- ${c.caseName} (${c.citation}) - Held: ${c.held} [Checked: ${c.dateChecked}]`).join('\n')}
 `;
 
@@ -161,18 +197,23 @@ ${params.retrievedCases.map((c) => `- ${c.caseName} (${c.citation}) - Held: ${c.
   }
 
   const response = await callGeminiWithRetry({
-    model: MODEL_NAME,
+    model: FAST_MODEL_NAME,
     contents: contents.length === 1 ? contents[0].text! : { parts: contents },
     config: {
       systemInstruction,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
         properties: {
+          detectedAreaSlug: { type: Type.STRING },
+          requiresCourtDirectly: { type: Type.BOOLEAN },
+          involvesMonetaryClaim: { type: Type.BOOLEAN },
           title: { type: Type.STRING },
           whatHappened: { type: Type.STRING },
           yourRights: { type: Type.STRING },
           remedies: { type: Type.ARRAY, items: { type: Type.STRING } },
+          recommendedOutcomeSummary: { type: Type.STRING },
           deadlines: { type: Type.STRING },
           recommendedRoute: { type: Type.STRING },
           recommendedAuthority: { type: Type.STRING },
@@ -191,10 +232,14 @@ ${params.retrievedCases.map((c) => `- ${c.caseName} (${c.citation}) - Held: ${c.
           disclaimer: { type: Type.STRING },
         },
         required: [
+          'detectedAreaSlug',
+          'requiresCourtDirectly',
+          'involvesMonetaryClaim',
           'title',
           'whatHappened',
           'yourRights',
           'remedies',
+          'recommendedOutcomeSummary',
           'deadlines',
           'recommendedRoute',
           'recommendedAuthority',
@@ -207,10 +252,14 @@ ${params.retrievedCases.map((c) => `- ${c.caseName} (${c.citation}) - Held: ${c.
   });
 
   const parsed = safeParseJsonObject<{
+    detectedAreaSlug?: string;
+    requiresCourtDirectly?: boolean;
+    involvesMonetaryClaim?: boolean;
     title?: string;
     whatHappened?: string;
     yourRights?: string;
     remedies?: string[];
+    recommendedOutcomeSummary?: string;
     deadlines?: string;
     recommendedRoute?: string;
     recommendedAuthority?: string;
@@ -220,10 +269,14 @@ ${params.retrievedCases.map((c) => `- ${c.caseName} (${c.citation}) - Held: ${c.
   }>(response.text);
 
   return {
-    title: sanitizeAiText(parsed.title || params.areaTitle),
+    detectedAreaSlug: sanitizeAiText(parsed.detectedAreaSlug || ''),
+    requiresCourtDirectly: Boolean(parsed.requiresCourtDirectly),
+    involvesMonetaryClaim: Boolean(parsed.involvesMonetaryClaim),
+    title: sanitizeAiText(parsed.title || params.areaTitle || 'Legal Analysis'),
     whatHappened: sanitizeAiText(parsed.whatHappened || ''),
     yourRights: sanitizeAiText(parsed.yourRights || ''),
     remedies: Array.isArray(parsed.remedies) ? parsed.remedies.filter(Boolean).map(sanitizeAiText) : [],
+    recommendedOutcomeSummary: sanitizeAiText(parsed.recommendedOutcomeSummary || ''),
     deadlines: sanitizeAiText(parsed.deadlines || params.rightsMapContext.deadlineRule),
     recommendedRoute: sanitizeAiText(parsed.recommendedRoute || 'authority'),
     recommendedAuthority: sanitizeAiText(parsed.recommendedAuthority || params.rightsMapContext.authorityName),
@@ -304,17 +357,32 @@ export async function generatePublicDocumentPack(params: {
     summaryOfFacts: string;
     reliefRequested: string;
   };
+  chronology?: Array<{ date: string; event: string }>;
   verifiedStatutes: string[];
-}): Promise<Array<{ id: string; title: string; templateType: string; content: string; generatedAt: string }>> {
+}): Promise<
+  Array<{
+    id: string;
+    title: string;
+    templateType: string;
+    content: string;
+    generatedAt: string;
+    verified: boolean;
+  }>
+> {
   const targetLang = languageLabel(params.language);
   const todayStr = new Date().toISOString().slice(0, 10);
   const templates = params.templates.length
     ? params.templates
     : [{ id: 'primary-complaint', title: 'Formal Demand & Authority Complaint', templateType: 'authority_complaint' }];
 
+  const chronologyBlock =
+    params.chronology && params.chronology.length > 0
+      ? params.chronology.map((row, idx) => `${idx + 1}. [${row.date || 'Date'}] ${row.event}`).join('\n')
+      : params.userFacts.summaryOfFacts;
+
   const response = await callGeminiWithRetry({
-    model: MODEL_NAME,
-    contents: `Draft EVERY official Sri Lankan legal document template listed below for submission to lawyers, government authorities, or NGOs in ${targetLang}.
+    model: FAST_MODEL_NAME,
+    contents: `Draft EVERY official Sri Lankan legal document template listed below in ${targetLang} ready to deliver to lawyers, government authorities, or NGOs.
 Legal Area: ${params.areaName}
 Recipient Authority / Respondent: ${params.authorityName}
 Current Date: ${todayStr}
@@ -327,13 +395,14 @@ Facts Provided:
 - Complainant / Sender: ${params.userFacts.complainantName}, ${params.userFacts.complainantAddress}
 - Respondent / Opposite Party: ${params.userFacts.respondentName}, ${params.userFacts.respondentAddress}
 - Incident Date: ${params.userFacts.incidentDate}
-- Claim / Value (if applicable): ${params.userFacts.claimAmountLkr || 'N/A'}
-- Factual Summary: ${params.userFacts.summaryOfFacts}
+${params.userFacts.claimAmountLkr ? `- Claim / Value (LKR): ${params.userFacts.claimAmountLkr}` : ''}
+- Chronology of Events:\n${chronologyBlock}
 - Relief Sought: ${params.userFacts.reliefRequested}
 
-For each template, produce a complete official Sri Lankan submission with formal Recipient/Caption block, Date (${todayStr}), Subject line, numbered factual paragraphs, Statutory Grounds strictly from the Applicable Verified Statutes above, Prayers / Relief Sought, Schedule of Annexures, and Formal Signature/NIC/Date block. Do NOT add any app branding or notes about verification software.`,
+For each template, write a crisp, authentic official Sri Lankan submission with Recipient block, Date (${todayStr}), Subject line, numbered chronological factual paragraphs, Statutory Grounds, Prayers/Relief, Schedule of Annexures, and Signature/NIC/Date block.`,
     config: {
-      systemInstruction: `Draft strictly in ${targetLang}. Cite only the verified statutes provided. Return JSON array matching all requested template IDs. ${STRICT_STYLE_RULES}`,
+      systemInstruction: `Draft strictly in ${targetLang}. Cite only the verified statutes provided. Return JSON matching all requested template IDs. ${STRICT_STYLE_RULES}`,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
@@ -373,10 +442,44 @@ For each template, produce a complete official Sri Lankan submission with formal
       templateType: tpl.templateType,
       content:
         content ||
-        `FORMAL SUBMISSION: ${tpl.title.toUpperCase()}\nDate: ${todayStr}\n\nTo:\n${params.authorityName}\n\nFrom:\n${params.userFacts.complainantName}\n${params.userFacts.complainantAddress}\n\nRespondent / Opposite Party:\n${params.userFacts.respondentName} (${params.userFacts.respondentAddress})\nDate of Incident: ${params.userFacts.incidentDate}\n\n1. STATEMENT OF FACTS\n${params.userFacts.summaryOfFacts}\n\n2. STATUTORY GROUNDS\n${params.verifiedStatutes.join(', ')}\n\n3. RELIEF SOUGHT\n${params.userFacts.reliefRequested}\n\n4. SCHEDULE OF ANNEXURES\n[List copies of NIC, receipts, contracts, or correspondence]\n\nYours faithfully,\n\n____________________________\n${params.userFacts.complainantName}\nNIC No.: ____________________\nDate: ${todayStr}`,
+        `FORMAL SUBMISSION: ${tpl.title.toUpperCase()}\nDate: ${todayStr}\n\nTo:\n${params.authorityName}\n\nFrom:\n${params.userFacts.complainantName}\n${params.userFacts.complainantAddress}\n\nRespondent / Opposite Party:\n${params.userFacts.respondentName} (${params.userFacts.respondentAddress})\nDate of Incident: ${params.userFacts.incidentDate}\n\n1. STATEMENT OF FACTS\n${chronologyBlock}\n\n2. STATUTORY GROUNDS\n${params.verifiedStatutes.join(', ')}\n\n3. RELIEF SOUGHT\n${params.userFacts.reliefRequested}\n\n4. SCHEDULE OF ANNEXURES\n- Copy of National Identity Card (NIC)\n- Supporting receipts, letters, and contracts\n\nYours faithfully,\n\n____________________________\n${params.userFacts.complainantName}\nNIC No.: ____________________\nDate: ${todayStr}`,
       generatedAt: nowIso,
+      verified: false,
     };
   });
+}
+
+export async function regenerateSinglePublicDoc(params: {
+  language: string;
+  areaName: string;
+  authorityName: string;
+  docTitle: string;
+  existingContent: string;
+  correctionInstruction: string;
+  verifiedStatutes: string[];
+}): Promise<string> {
+  const targetLang = languageLabel(params.language);
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const response = await callGeminiWithRetry({
+    model: FAST_MODEL_NAME,
+    contents: `Revise ONLY the following official Sri Lankan document in ${targetLang} applying the citizen's requested factual/detail changes accurately.
+Document Title: ${params.docTitle}
+Legal Area: ${params.areaName}
+Authority / Recipient: ${params.authorityName}
+Current Date: ${todayStr}
+Verified Statutes: ${params.verifiedStatutes.join(', ')}
+
+CORRECTION / CHANGE DETAILS REQUESTED:
+${params.correctionInstruction}
+
+EXISTING OFFICIAL DRAFT:
+${params.existingContent}`,
+    config: {
+      systemInstruction: `Respond ONLY with the complete revised official Sri Lankan legal document in ${targetLang}. Keep authentic official layout, no app attribution, and strictly use "-" instead of "—". ${STRICT_STYLE_RULES}`,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+    },
+  });
+  return sanitizeAiText(response.text || params.existingContent);
 }
 
 export async function summarizeUploadedDocument(params: {
