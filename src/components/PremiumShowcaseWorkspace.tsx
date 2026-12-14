@@ -14,6 +14,7 @@ import {
   Handshake,
   Landmark,
   Languages,
+  Lock,
   MessageSquare,
   Newspaper,
   Send,
@@ -24,6 +25,16 @@ import { useApp } from '../contexts/AppContext';
 import { useLiveDateTime } from '../lib/datetime';
 import { UI_TEXT, type Lang } from '../lib/i18n';
 import { downloadOfficialDocumentPdf } from '../lib/pdf';
+import {
+  ADDON_PRICES_LKR,
+  BILLING_CYCLES,
+  PRIMARY_DESK_PRICES_LKR,
+  computePlanTotals,
+  getSubscriptionStatus,
+  type AddonCode,
+  type BillingCycle,
+  type PrimaryDeskCode,
+} from '../lib/pricing-and-districts';
 import { LawyerProWorkspace } from './LawyerProWorkspace';
 import { ProPluginsAndLibrary, type ProPluginTab } from './ProPluginsAndLibrary';
 
@@ -117,21 +128,8 @@ function tr(row: Record<string, unknown>, base: string, lang: Lang): string {
   return typeof fallback === 'string' ? fallback : '';
 }
 
-const PLAN_PRICES = {
-  monthly: { labelEn: 'Monthly', labelSi: 'මාසික', labelTa: 'மாதாந்திரம்', baseLkr: 1550 },
-  half_year: { labelEn: 'Half-Year', labelSi: 'අර්ධ වාර්ෂික', labelTa: 'அரையாண்டு', baseLkr: 7550 },
-  annual: { labelEn: 'Annual', labelSi: 'වාර්ෂික', labelTa: 'ஆண்டு', baseLkr: 14950 },
-} as const;
-
-type BillingCycle = keyof typeof PLAN_PRICES;
-type DeskId = 'practice' | 'corporate' | 'banking' | 'adr' | 'study';
+type DeskId = PrimaryDeskCode;
 type StudyCat = 'books' | 'cases' | 'statutes' | 'assistant';
-type AddonCode =
-  | 'doc_reader'
-  | 'doc_generator'
-  | 'phrase_translator'
-  | 'doc_translator'
-  | 'legal_dictionary';
 
 const ADDON_TO_PLUGIN_TAB: Record<AddonCode, ProPluginTab> = {
   doc_reader: 'rag-reader',
@@ -228,9 +226,10 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
   const t = UI_TEXT[lang];
   const liveClock = useLiveDateTime(lang);
 
-  const [cycle, setCycle] = useState<BillingCycle>('annual');
+  const [cycle, setCycle] = useState<BillingCycle>('monthly');
   const [paymentMethod, setPaymentMethod] = useState<'card' | 'lankaqr' | 'wallet'>('card');
-  const [selectedAddons, setSelectedAddons] = useState<AddonCode[]>(['doc_reader']);
+  const [selectedDesks, setSelectedDesks] = useState<PrimaryDeskCode[]>(['practice']);
+  const [selectedAddons, setSelectedAddons] = useState<AddonCode[]>([]);
   const [checkoutBusy, setCheckoutBusy] = useState(false);
   const [checkoutStatusMsg, setCheckoutStatusMsg] = useState<string | null>(null);
 
@@ -278,13 +277,29 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
   const [gazettes, setGazettes] = useState<GazetteRow[]>([]);
   const [news, setNews] = useState<NewsRow[]>([]);
 
-  const isPremium = profile?.subscriptionTier === 'premium';
-  const activeAddonSet = new Set(profile?.activeAddonsJson || []);
+  const subStatus = getSubscriptionStatus(profile || {});
+  const isAnyDeskEntitled = subStatus.isEntitled && subStatus.activeDesks.length > 0;
+  const activeDeskSet = new Set(subStatus.isEntitled ? subStatus.activeDesks : []);
+  const activeAddonSet = new Set(subStatus.isEntitled ? subStatus.activeAddons : []);
 
-  // Respond to AppMenuDrawer section navigation
+  const profileSyncSignature = `${profile?.uid || ''}|${profile?.premiumPlan || ''}|${JSON.stringify(profile?.activePrimaryDesksJson || [])}|${JSON.stringify(profile?.activeAddonsJson || [])}`;
+
+  useEffect(() => {
+    if (!profile) return;
+    if (subStatus.hasAnyModule) {
+      setCycle(subStatus.cycle);
+      setSelectedDesks(subStatus.activeDesks);
+      setSelectedAddons(subStatus.activeAddons);
+    }
+  }, [profileSyncSignature]);
+
+  // Respond to AppMenuDrawer / Renewal Banner section navigation
   useEffect(() => {
     if (!requestedSection) return;
-    if (
+    if (requestedSection === 'fee-builder') {
+      const el = document.getElementById('premium-fee-builder');
+      el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else if (
       requestedSection === 'practice' ||
       requestedSection === 'corporate' ||
       requestedSection === 'banking' ||
@@ -338,7 +353,10 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
   }, []);
 
   const loadDeskSessions = useCallback(async () => {
-    if (!isPremium) return;
+    if (!isAnyDeskEntitled) {
+      setDeskSessions([]);
+      return;
+    }
     try {
       const rows = await apiFetch<DeskSessionRow[]>('/api/pro/desk-sessions');
       if (Array.isArray(rows)) {
@@ -347,7 +365,7 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
     } catch {
       // ignore transient error
     }
-  }, [isPremium, apiFetch]);
+  }, [isAnyDeskEntitled, apiFetch]);
 
   useEffect(() => {
     loadLibrary();
@@ -359,19 +377,17 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
 
   const addons: Array<{
     id: AddonCode;
-    priceLkr: number;
     icon: React.ReactNode;
     name: Record<Lang, string>;
     desc: Record<Lang, string>;
   }> = [
     {
       id: 'doc_reader',
-      priceLkr: 500,
       icon: <FileSearch className="h-4 w-4" />,
       name: {
-        en: '1. Legal Document Reader',
-        si: '1. නීති ලේඛන කියවනය',
-        ta: '1. சட்ட ஆவண வாசிப்பான்',
+        en: 'Legal Document Reader',
+        si: 'නීති ලේඛන කියවනය',
+        ta: 'சட்ட ஆவண வாசிப்பான்',
       },
       desc: {
         en: 'Upload any legal document in English, Sinhala, or Tamil for full RAG context summaries, risk identification, and citation Q&A.',
@@ -381,12 +397,11 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
     },
     {
       id: 'doc_generator',
-      priceLkr: 1000,
       icon: <FileText className="h-4 w-4" />,
       name: {
-        en: '2. Legal Document Generator',
-        si: '2. නීති ලේඛන උත්පාදකය',
-        ta: '2. சட்ட ஆவண உருவாக்கி',
+        en: 'Legal Document Generator',
+        si: 'නීති ලේඛන උත්පාදකය',
+        ta: 'சட்ட ஆவண உருவாக்கி',
       },
       desc: {
         en: 'Generates court plaints, petitions, contracts, and statutory notices in EN, SI, or TA ready for official PDF export.',
@@ -396,12 +411,11 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
     },
     {
       id: 'phrase_translator',
-      priceLkr: 500,
       icon: <Languages className="h-4 w-4" />,
       name: {
-        en: '3. Legal Translator',
-        si: '3. නීති පරිවර්තකය',
-        ta: '3. சட்ட மொழிபெயர்ப்பாளர்',
+        en: 'Legal Translator',
+        si: 'නීති පරිවර්තකය',
+        ta: 'சட்ட மொழிபெயர்ப்பாளர்',
       },
       desc: {
         en: 'Translates legal clauses, phrases, and Latin maxims dynamically between English, Sinhala, and Tamil with term locking.',
@@ -411,12 +425,11 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
     },
     {
       id: 'doc_translator',
-      priceLkr: 2000,
       icon: <Globe className="h-4 w-4" />,
       name: {
-        en: '4. Legal Document Translator (PDF)',
-        si: '4. සම්පූර්ණ ලේඛන පරිවර්තකය (PDF)',
-        ta: '4. முழு ஆவண மொழிபெயர்ப்பாளர் (PDF)',
+        en: 'Legal Document Translator (PDF)',
+        si: 'සම්පූර්ණ ලේඛන පරිවර්තකය (PDF)',
+        ta: 'முழு ஆவண மொழிபெயர்ப்பாளர் (PDF)',
       },
       desc: {
         en: 'Full-document legal translation across English, Sinhala, and Tamil with clean official PDF download.',
@@ -426,12 +439,11 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
     },
     {
       id: 'legal_dictionary',
-      priceLkr: 500,
       icon: <BookOpen className="h-4 w-4" />,
       name: {
-        en: '5. Legal Dictionary',
-        si: '5. නීති ශබ්දකෝෂය',
-        ta: '5. சட்ட அகராதி',
+        en: 'Legal Dictionary',
+        si: 'නීති ශබ්දකෝෂය',
+        ta: 'சட்ட அகராதி',
       },
       desc: {
         en: 'Trilingual Sri Lankan statutory and Roman-Dutch dictionary with live AI lookup for custom legal maxims.',
@@ -530,18 +542,27 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
     },
   ];
 
+  const toggleDesk = (id: PrimaryDeskCode) => {
+    setSelectedDesks((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
   const toggleAddon = (id: AddonCode) => {
     setSelectedAddons((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
-  const pricing = PLAN_PRICES[cycle];
-  const addonsSum = selectedAddons.reduce(
-    (sum, code) => sum + (addons.find((a) => a.id === code)?.priceLkr || 0),
-    0
-  );
-  const totalLkr = pricing.baseLkr + addonsSum;
+  const feeTotals = computePlanTotals(cycle, selectedDesks, selectedAddons);
+  const canCheckout = feeTotals.primaryDesks.length > 0 || feeTotals.addons.length > 0;
+
+  const focusFeeBuilderForDesk = (deskId: PrimaryDeskCode) => {
+    setSelectedDesks((prev) => (prev.includes(deskId) ? prev : [...prev, deskId]));
+    document.getElementById('premium-fee-builder')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
 
   const handleActivatePlan = async () => {
+    if (!canCheckout) {
+      setCheckoutStatusMsg('Select at least one Primary Desk or Add-on above to proceed.');
+      return;
+    }
     setCheckoutBusy(true);
     setCheckoutStatusMsg(null);
     try {
@@ -549,12 +570,15 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
         transaction: { gatewayRef: string };
         totalLkr: number;
         plan: string;
+        subscriptionExpiresAt: string;
       }>('/api/payments/checkout', {
         method: 'POST',
         body: JSON.stringify({
           purpose: 'premium_subscription',
+          cycle,
           plan: cycle,
-          addons: selectedAddons,
+          primaryDesks: feeTotals.primaryDesks,
+          addons: feeTotals.addons,
           paymentMethod,
         }),
       });
@@ -562,28 +586,26 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
       await refreshNotifications();
       await loadDeskSessions();
       setCheckoutStatusMsg(
-        `Premium Tier active (${res.plan.replace('_', '-')} plan, ${selectedAddons.length} add-on(s), total LKR ${res.totalLkr.toLocaleString()} - Ref: ${res.transaction.gatewayRef}).`
+        `Subscription active (${BILLING_CYCLES[cycle].labelEn} - ${feeTotals.primaryDesks.length} Desk(s), ${feeTotals.addons.length} Add-on(s), Total LKR ${res.totalLkr.toLocaleString()}.00 - Expires ${res.subscriptionExpiresAt.slice(0, 10)} - Ref: ${res.transaction.gatewayRef}).`
       );
     } catch (err: unknown) {
-      setCheckoutStatusMsg(err instanceof Error ? err.message : 'Unable to activate Premium subscription.');
+      setCheckoutStatusMsg(err instanceof Error ? err.message : 'Unable to activate subscription.');
     } finally {
       setCheckoutBusy(false);
     }
   };
 
   const handleToggleSingleAddon = async (code: AddonCode) => {
-    if (!isPremium) {
-      setCheckoutStatusMsg('Activate a Premium plan above first, or include this add-on in your plan activation.');
-      return;
-    }
     setAddonBusy(true);
+    setCheckoutStatusMsg(null);
     try {
       const action = activeAddonSet.has(code) ? 'deactivate' : 'activate';
       await apiFetch('/api/pro/addons/activate', {
         method: 'POST',
-        body: JSON.stringify({ addonCode: code, action }),
+        body: JSON.stringify({ addonCode: code, action, cycle }),
       });
       await refreshProfile();
+      await refreshNotifications();
     } catch (err: unknown) {
       setCheckoutStatusMsg(err instanceof Error ? err.message : 'Unable to update add-on status.');
     } finally {
@@ -594,8 +616,8 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
   const handleRunDeskAssist = async (e: React.FormEvent) => {
     e.preventDefault();
     setDeskError(null);
-    if (!isPremium) {
-      setDeskError('Please click Activate / Update Premium Plan above to unlock live specialist desk generation.');
+    if (!activeDeskSet.has(activeDesk)) {
+      setDeskError(`Activate "${currentDeskObj.title.en}" above to execute specialist desk workflows.`);
       return;
     }
     if (deskFacts.trim().length < 10) {
@@ -631,8 +653,8 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
   const handleAskStudentAi = async (e: React.FormEvent) => {
     e.preventDefault();
     setStudentError(null);
-    if (!isPremium) {
-      setStudentError('Activate a Premium plan above to chat with the Student AI Assistant.');
+    if (!activeDeskSet.has('study')) {
+      setStudentError('Activate the Legal Study Desk in the Fee Frame above to chat with the Student AI Assistant.');
       return;
     }
     if (studentQuestion.trim().length < 4) {
@@ -693,32 +715,40 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
             <p className="text-xs sm:text-sm text-zinc-300 mt-0.5 max-w-3xl">{t.proSub}</p>
           </div>
           <div className="flex flex-col items-end gap-1.5">
-            <span className="rounded border border-zinc-700 px-3 py-1 text-[11px] font-mono text-zinc-200">
+            <span className="rounded border border-zinc-700 px-3 py-1 text-[11px] font-mono tabular-nums text-zinc-200">
               {liveClock.fullStamp}
             </span>
             <span
-              className={`rounded px-2.5 py-0.5 text-[11px] font-semibold ${
-                isPremium ? 'bg-white text-zinc-950' : 'border border-zinc-700 text-zinc-300'
+              className={`rounded px-2.5 py-0.5 text-[11px] font-mono tabular-nums font-semibold ${
+                subStatus.isExpired
+                  ? 'bg-red-600 text-white'
+                  : subStatus.isEntitled
+                    ? 'bg-white text-zinc-950'
+                    : 'border border-zinc-700 text-zinc-300'
               }`}
             >
-              {isPremium
-                ? `Premium Active (${(profile?.premiumPlan || 'monthly').replace('_', '-')})`
-                : 'Select Plan Below to Activate Premium'}
+              {subStatus.isExpired
+                ? `Expired (${subStatus.expiresAtIso?.slice(0, 10) || ''}) - Renew Below`
+                : subStatus.isEntitled
+                  ? `Active (${BILLING_CYCLES[subStatus.cycle].labelEn}) - ${subStatus.activeDesks.length} Desk(s), ${subStatus.activeAddons.length} Add-on(s) - Until ${subStatus.expiresAtIso?.slice(0, 10) || ''}`
+                  : 'Select Primary Desks or Standalone Add-ons Below'}
             </span>
           </div>
         </div>
       </section>
 
-      {/* 1. SUBSCRIPTION PRICING & ADD-ON ACTIVATION */}
-      <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 sm:p-6 space-y-5">
+      {/* 1. SUBSCRIPTION FEE FRAME (5 PRIMARY DESKS + 5 STANDALONE/BUNDLED ADD-ONS) */}
+      <section
+        id="premium-fee-builder"
+        className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 sm:p-6 space-y-5"
+      >
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 dark:border-zinc-800 pb-4">
           <div>
             <h2 className="text-base font-bold text-zinc-950 dark:text-white">
-              Premium Subscription Plans & Paid Add-On Activation
+              Subscription Fee Frame - Modular Primary Desks & Add-ons
             </h2>
             <p className="text-xs text-zinc-500 mt-0.5">
-              Base Premium Plans: Monthly 1,550 LKR · Half-Year 7,550 LKR · Annual 14,950 LKR | Individual Paid Add-Ons:
-              Reader 500 LKR · Generator 1,000 LKR · Legal Translator 500 LKR · Doc Translator 2,000 LKR · Dictionary 500 LKR
+              Select individual Primary Desks below or purchase any Add-on standalone without a Primary Desk. Rates shown in LKR across Monthly (30d), Half an Year (180d), and Annual (365d).
             </p>
           </div>
           <div className="flex items-center gap-1 rounded-lg bg-zinc-100 dark:bg-zinc-800 p-1">
@@ -734,53 +764,136 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
                 }`}
               >
                 {lang === 'si'
-                  ? PLAN_PRICES[c].labelSi
+                  ? BILLING_CYCLES[c].labelSi
                   : lang === 'ta'
-                    ? PLAN_PRICES[c].labelTa
-                    : PLAN_PRICES[c].labelEn}
+                    ? BILLING_CYCLES[c].labelTa
+                    : BILLING_CYCLES[c].labelEn}
               </button>
             ))}
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {(['monthly', 'half_year', 'annual'] as BillingCycle[]).map((c) => {
-            const p = PLAN_PRICES[c];
-            const isSelected = cycle === c;
-            return (
+        {/* Primary Features Matrix */}
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-bold uppercase tracking-wider text-zinc-700 dark:text-zinc-300">
+              Primary Features (Select Individual Desks)
+            </div>
+            <div className="flex items-center gap-2 text-[11px]">
               <button
-                key={c}
                 type="button"
-                onClick={() => setCycle(c)}
-                className={`rounded-xl border p-4 text-left transition-colors ${
-                  isSelected
-                    ? 'border-zinc-950 dark:border-white bg-zinc-50 dark:bg-zinc-950'
-                    : 'border-zinc-200 dark:border-zinc-800 hover:border-zinc-400'
-                }`}
+                onClick={() => setSelectedDesks(desks.map((d) => d.id))}
+                className="rounded border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
               >
-                <div className="text-xs font-semibold text-zinc-500">
-                  {lang === 'si' ? p.labelSi : lang === 'ta' ? p.labelTa : p.labelEn} Plan
-                </div>
-                <div className="mt-1 text-2xl font-bold font-mono text-zinc-950 dark:text-white">
-                  LKR {p.baseLkr.toLocaleString()}
-                </div>
-                <div className="mt-2 text-[11px] text-zinc-500">
-                  Includes all 5 Primary Legal Desks & Free News/Library
-                </div>
+                Select All 5 Desks
               </button>
-            );
-          })}
+              <button
+                type="button"
+                onClick={() => setSelectedDesks([])}
+                className="rounded border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                Clear Desks (Add-on Only)
+              </button>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-lg border border-zinc-200 dark:border-zinc-800">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 text-[11px] uppercase tracking-wider text-zinc-500">
+                <tr>
+                  <th className="px-3 py-2.5">Select</th>
+                  <th className="px-3 py-2.5">Primary Feature Desk</th>
+                  <th className={`px-3 py-2.5 text-right font-mono tabular-nums ${cycle === 'monthly' ? 'text-zinc-950 dark:text-white font-bold' : ''}`}>
+                    Monthly
+                  </th>
+                  <th className={`px-3 py-2.5 text-right font-mono tabular-nums ${cycle === 'half_year' ? 'text-zinc-950 dark:text-white font-bold' : ''}`}>
+                    Half an Year
+                  </th>
+                  <th className={`px-3 py-2.5 text-right font-mono tabular-nums ${cycle === 'annual' ? 'text-zinc-950 dark:text-white font-bold' : ''}`}>
+                    Annual
+                  </th>
+                  <th className="px-3 py-2.5 text-right">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800">
+                {desks.map((d) => {
+                  const checked = selectedDesks.includes(d.id);
+                  const owned = activeDeskSet.has(d.id);
+                  const rates = PRIMARY_DESK_PRICES_LKR[d.id];
+                  return (
+                    <tr
+                      key={d.id}
+                      onClick={() => toggleDesk(d.id)}
+                      className={`cursor-pointer transition-colors ${
+                        checked
+                          ? 'bg-zinc-100/80 dark:bg-zinc-800/60'
+                          : 'hover:bg-zinc-50 dark:hover:bg-zinc-950/60'
+                      }`}
+                    >
+                      <td className="px-3 py-2.5">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleDesk(d.id)}
+                          onClick={(ev) => ev.stopPropagation()}
+                          aria-label={`Select ${d.title.en}`}
+                          className="h-4 w-4 accent-zinc-950 dark:accent-white"
+                        />
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <div className="font-bold text-zinc-950 dark:text-white flex items-center gap-1.5">
+                          {d.icon}
+                          <span>{d.title[lang]}</span>
+                        </div>
+                        <div className="text-[11px] text-zinc-500">{d.audience[lang]}</div>
+                      </td>
+                      <td className={`px-3 py-2.5 text-right font-mono tabular-nums ${cycle === 'monthly' ? 'font-bold text-zinc-950 dark:text-white' : 'text-zinc-500'}`}>
+                        LKR {rates.monthly.toLocaleString()}.00
+                      </td>
+                      <td className={`px-3 py-2.5 text-right font-mono tabular-nums ${cycle === 'half_year' ? 'font-bold text-zinc-950 dark:text-white' : 'text-zinc-500'}`}>
+                        LKR {rates.half_year.toLocaleString()}.00
+                      </td>
+                      <td className={`px-3 py-2.5 text-right font-mono tabular-nums ${cycle === 'annual' ? 'font-bold text-zinc-950 dark:text-white' : 'text-zinc-500'}`}>
+                        LKR {rates.annual.toLocaleString()}.00
+                      </td>
+                      <td className="px-3 py-2.5 text-right">
+                        {owned ? (
+                          <span className="inline-block rounded border border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 px-2 py-0.5 text-[10px] font-mono font-bold text-emerald-700 dark:text-emerald-300">
+                            ACTIVE
+                          </span>
+                        ) : (
+                          <span className="inline-block rounded border border-zinc-300 dark:border-zinc-700 px-2 py-0.5 text-[10px] font-mono text-zinc-500">
+                            {checked ? 'SELECTED' : 'OPTIONAL'}
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         </div>
 
-        {/* Paid Add-Ons Selector + Payment Trigger */}
-        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-3">
+        {/* Add-Ons Selector (Standalone or Bundled) + Checkout Bar */}
+        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-xs font-bold flex items-center gap-1.5">
-              <Calculator className="h-4 w-4" />
-              <span>Select Individually Charged Paid Add-Ons to Bundle</span>
+            <div>
+              <div className="text-xs font-bold flex items-center gap-1.5 text-zinc-950 dark:text-white">
+                <Calculator className="h-4 w-4" />
+                <span>Add-ons (Standalone or Bundled with Any Primary Desk)</span>
+              </div>
+              <div className="text-[11px] font-mono tabular-nums text-zinc-500 mt-0.5">
+                Each Add-on: LKR 299.00 Monthly | LKR 1,299.00 Half an Year | LKR 2,499.00 Annual
+              </div>
             </div>
-            <div className="font-mono text-sm font-bold text-zinc-950 dark:text-white">
-              Total: LKR {totalLkr.toLocaleString()}
+            <div className="text-right font-mono tabular-nums text-xs">
+              <div className="text-zinc-500">
+                Desks ({feeTotals.primaryDesks.length}): LKR {feeTotals.desksSubtotalLkr.toLocaleString()}.00 + Add-ons ({feeTotals.addons.length}): LKR {feeTotals.addonsSubtotalLkr.toLocaleString()}.00
+              </div>
+              <div className="text-base font-bold text-zinc-950 dark:text-white">
+                Payable Total ({BILLING_CYCLES[cycle].labelEn}): LKR {feeTotals.totalLkr.toLocaleString()}.00
+              </div>
             </div>
           </div>
 
@@ -788,13 +901,14 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
             {addons.map((a) => {
               const checked = selectedAddons.includes(a.id);
               const owned = activeAddonSet.has(a.id);
+              const cycleRate = ADDON_PRICES_LKR[a.id][cycle];
               return (
                 <label
                   key={a.id}
-                  className={`flex flex-col justify-between gap-1 rounded-lg border p-2.5 text-xs cursor-pointer ${
+                  className={`flex flex-col justify-between gap-1.5 rounded-lg border p-3 text-xs cursor-pointer ${
                     checked
                       ? 'border-zinc-950 dark:border-white bg-white dark:bg-zinc-900'
-                      : 'border-zinc-200 dark:border-zinc-800'
+                      : 'border-zinc-200 dark:border-zinc-800 bg-white/70 dark:bg-zinc-900/40'
                   }`}
                 >
                   <div className="flex items-start gap-2">
@@ -804,10 +918,12 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
                       onChange={() => toggleAddon(a.id)}
                       className="mt-0.5 accent-zinc-950 dark:accent-white"
                     />
-                    <span className="font-medium leading-tight">{a.name[lang]}</span>
+                    <span className="font-semibold leading-tight">{a.name[lang]}</span>
                   </div>
-                  <div className="flex items-center justify-between text-[10px] font-mono text-zinc-500 pt-1">
-                    <span>LKR {a.priceLkr.toLocaleString()}</span>
+                  <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-zinc-500 pt-1 border-t border-zinc-100 dark:border-zinc-800">
+                    <span className="font-bold text-zinc-900 dark:text-zinc-200">
+                      LKR {cycleRate.toLocaleString()}.00
+                    </span>
                     {owned && <span className="text-emerald-600 dark:text-emerald-400 font-bold">ACTIVE</span>}
                   </div>
                 </label>
@@ -835,17 +951,19 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
 
             <button
               type="button"
-              disabled={checkoutBusy}
+              disabled={checkoutBusy || !canCheckout}
               onClick={handleActivatePlan}
-              className="inline-flex items-center gap-2 rounded-lg bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90 disabled:opacity-60"
+              className="inline-flex items-center gap-2 rounded-lg bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-mono tabular-nums font-semibold text-white dark:text-zinc-950 hover:opacity-90 disabled:opacity-50"
             >
               <CreditCard className="h-3.5 w-3.5" />
               <span>
                 {checkoutBusy
                   ? 'Activating...'
-                  : isPremium
-                    ? 'Update Premium Plan & Add-Ons'
-                    : `Activate Premium Plan (LKR ${totalLkr.toLocaleString()})`}
+                  : !canCheckout
+                    ? 'Select at least 1 Primary Desk or Add-on'
+                    : subStatus.isEntitled
+                      ? `Update Subscription (LKR ${feeTotals.totalLkr.toLocaleString()}.00)`
+                      : `Activate Selected Plan (LKR ${feeTotals.totalLkr.toLocaleString()}.00)`}
               </span>
             </button>
           </div>
@@ -867,40 +985,44 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
           <div>
             <h2 className="text-base font-bold text-zinc-950 dark:text-white">5 Functional Primary Premium Desks</h2>
             <p className="text-xs text-zinc-500 mt-0.5">
-              Switch between desks below. All workflows generate official documents in English, Sinhala, or Tamil.
+              Each desk operates independently and generates official court or sector documents in English, Sinhala, or Tamil.
             </p>
           </div>
-          {!isPremium && (
-            <button
-              type="button"
-              disabled={checkoutBusy}
-              onClick={handleActivatePlan}
-              className="rounded-lg bg-zinc-950 dark:bg-white px-3.5 py-1.5 text-xs font-semibold text-white dark:text-zinc-950"
-            >
-              Quick Activate Plan
-            </button>
-          )}
+          <span className="font-mono tabular-nums text-[11px] text-zinc-500">
+            {subStatus.activeDesks.length} of 5 Desks Unlocked
+          </span>
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-          {desks.map((d) => (
-            <button
-              key={d.id}
-              type="button"
-              onClick={() => setActiveDesk(d.id)}
-              className={`rounded-lg border p-3 text-left transition-colors ${
-                activeDesk === d.id
-                  ? 'border-zinc-950 bg-zinc-950 text-white dark:border-white dark:bg-white dark:text-zinc-950'
-                  : 'border-zinc-200 dark:border-zinc-800 hover:border-zinc-400'
-              }`}
-            >
-              <div className="flex items-center gap-1.5 text-xs font-bold">
-                {d.icon}
-                <span className="truncate">{d.title[lang]}</span>
-              </div>
-              <div className="mt-1 text-[10px] opacity-75 truncate">{d.audience[lang]}</div>
-            </button>
-          ))}
+          {desks.map((d) => {
+            const deskOwned = activeDeskSet.has(d.id);
+            const deskPrice = PRIMARY_DESK_PRICES_LKR[d.id][cycle];
+            return (
+              <button
+                key={d.id}
+                type="button"
+                onClick={() => setActiveDesk(d.id)}
+                className={`rounded-lg border p-3 text-left transition-colors ${
+                  activeDesk === d.id
+                    ? 'border-zinc-950 bg-zinc-950 text-white dark:border-white dark:bg-white dark:text-zinc-950'
+                    : 'border-zinc-200 dark:border-zinc-800 hover:border-zinc-400'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1 text-xs font-bold">
+                  <span className="flex items-center gap-1.5 truncate">
+                    {d.icon}
+                    <span className="truncate">{d.title[lang]}</span>
+                  </span>
+                </div>
+                <div className="mt-1 flex items-center justify-between text-[10px] font-mono tabular-nums opacity-85">
+                  <span className="truncate mr-1">{d.audience[lang]}</span>
+                  <span className="shrink-0 font-bold">
+                    {deskOwned ? 'ACTIVE' : `LKR ${deskPrice.toLocaleString()}`}
+                  </span>
+                </div>
+              </button>
+            );
+          })}
         </div>
 
         <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-5 space-y-4">
@@ -909,7 +1031,7 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
               <h3 className="text-base font-bold text-zinc-950 dark:text-white">{currentDeskObj.title[lang]}</h3>
               <p className="text-xs text-zinc-500">{currentDeskObj.audience[lang]}</p>
             </div>
-            {activeDesk === 'practice' && (
+            {activeDesk === 'practice' && activeDeskSet.has('practice') && (
               <div className="flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-1">
                 <button
                   type="button"
@@ -940,6 +1062,32 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
           <p className="text-xs sm:text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed">
             {currentDeskObj.desc[lang]}
           </p>
+
+          {!activeDeskSet.has(activeDesk) ? (
+            <div className="rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-5 flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 text-xs font-bold text-zinc-950 dark:text-white">
+                  <Lock className="h-4 w-4" />
+                  <span>
+                    {subStatus.isExpired
+                      ? `Subscription Expired - Renew "${currentDeskObj.title[lang]}"`
+                      : `Activate "${currentDeskObj.title[lang]}"`}
+                  </span>
+                </div>
+                <p className="text-xs font-mono tabular-nums text-zinc-500">
+                  Monthly: LKR {PRIMARY_DESK_PRICES_LKR[activeDesk].monthly.toLocaleString()}.00 | Half an Year: LKR {PRIMARY_DESK_PRICES_LKR[activeDesk].half_year.toLocaleString()}.00 | Annual: LKR {PRIMARY_DESK_PRICES_LKR[activeDesk].annual.toLocaleString()}.00
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => focusFeeBuilderForDesk(activeDesk)}
+                className="rounded-lg bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90"
+              >
+                Select in Fee Frame & Checkout
+              </button>
+            </div>
+          ) : (
+            <>
 
           {/* DESK 1A / 2 / 3 / 4: LIVE SPECIALIST LEGAL WORKSTATION */}
           {((activeDesk === 'practice' && practiceTab === 'simulator') ||
@@ -1185,7 +1333,7 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
                         className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-[11px] font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
                       >
                         <Download className="h-3.5 w-3.5" />
-                        <span>Download Study Chapter (.pdf)</span>
+                        <span>Download Study Chapter</span>
                       </button>
                     </div>
                     <pre className="whitespace-pre-wrap font-sans text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
@@ -1476,7 +1624,7 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
                               className="inline-flex items-center gap-1 rounded border border-zinc-300 dark:border-zinc-700 px-2 py-0.5 text-[10px] font-semibold"
                             >
                               <Download className="h-3 w-3" />
-                              <span>Study Note (.pdf)</span>
+                              <span>Study Note</span>
                             </button>
                           </div>
                           <div className="font-bold text-zinc-950 dark:text-white">{entry.promptText}</div>
@@ -1495,39 +1643,54 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
               )}
             </div>
           )}
+            </>
+          )}
         </div>
       </section>
 
-      {/* 3. FIVE FUNCTIONAL PAID ADD-ON PLUGINS */}
+      {/* 3. FIVE FUNCTIONAL STANDALONE OR BUNDLED ADD-ON PLUGINS */}
       <section
         id="premium-plugins-section"
         className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 sm:p-6 space-y-4"
       >
-        <div>
-          <h2 className="text-base font-bold text-zinc-950 dark:text-white">
-            5 Functional Paid Add-On Plugins (Reader · Generator · Translators · Dictionary)
-          </h2>
-          <p className="text-xs text-zinc-500 mt-0.5">
-            Select any add-on below to run it directly in English, Sinhala, or Tamil and export clean official PDFs.
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-bold text-zinc-950 dark:text-white">
+              5 Functional Add-On Tools (Reader · Generator · Translators · Dictionary)
+            </h2>
+            <p className="text-xs text-zinc-500 mt-0.5">
+              Purchasable standalone (LKR 299 Monthly / LKR 1,299 Half an Year / LKR 2,499 Annual) without any Primary Desk, or bundled with your desks.
+            </p>
+          </div>
+          <span className="font-mono tabular-nums text-[11px] text-zinc-500">
+            {subStatus.activeAddons.length} of 5 Add-ons Active
+          </span>
         </div>
 
         <div className="flex flex-wrap gap-2">
-          {addons.map((a) => (
-            <button
-              key={a.id}
-              type="button"
-              onClick={() => setActiveAddonTab(a.id)}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold ${
-                activeAddonTab === a.id
-                  ? 'border-zinc-950 bg-zinc-950 text-white dark:border-white dark:bg-white dark:text-zinc-950'
-                  : 'border-zinc-200 dark:border-zinc-800 hover:border-zinc-400'
-              }`}
-            >
-              {a.icon}
-              <span>{a.name[lang]}</span>
-            </button>
-          ))}
+          {addons.map((a) => {
+            const owned = activeAddonSet.has(a.id);
+            return (
+              <button
+                key={a.id}
+                type="button"
+                onClick={() => setActiveAddonTab(a.id)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold ${
+                  activeAddonTab === a.id
+                    ? 'border-zinc-950 bg-zinc-950 text-white dark:border-white dark:bg-white dark:text-zinc-950'
+                    : 'border-zinc-200 dark:border-zinc-800 hover:border-zinc-400'
+                }`}
+              >
+                {a.icon}
+                <span>{a.name[lang]}</span>
+                {owned && (
+                  <span className="ml-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-mono font-bold text-emerald-500">
+                    ON
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
 
         <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-4">
@@ -1540,7 +1703,7 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
               type="button"
               disabled={addonBusy}
               onClick={() => handleToggleSingleAddon(currentAddonObj.id)}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold shrink-0 ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-mono tabular-nums font-semibold shrink-0 ${
                 activeAddonSet.has(currentAddonObj.id)
                   ? 'border border-emerald-500 text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/30'
                   : 'bg-zinc-950 dark:bg-white text-white dark:text-zinc-950'
@@ -1548,14 +1711,42 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
               <span>
-                {activeAddonSet.has(currentAddonObj.id)
-                  ? 'Add-On Active'
-                  : `Activate Add-On (LKR ${currentAddonObj.priceLkr.toLocaleString()})`}
+                {addonBusy
+                  ? 'Updating...'
+                  : activeAddonSet.has(currentAddonObj.id)
+                    ? 'Add-On Active (Click to Disable)'
+                    : `Activate Standalone (LKR ${ADDON_PRICES_LKR[currentAddonObj.id][cycle].toLocaleString()}.00 / ${BILLING_CYCLES[cycle].labelEn})`}
               </span>
             </button>
           </div>
 
-          <ProPluginsAndLibrary activeTab={ADDON_TO_PLUGIN_TAB[activeAddonTab]} />
+          {activeAddonSet.has(currentAddonObj.id) ? (
+            <ProPluginsAndLibrary activeTab={ADDON_TO_PLUGIN_TAB[activeAddonTab]} />
+          ) : (
+            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 text-xs font-bold text-zinc-950 dark:text-white">
+                  <Lock className="h-4 w-4" />
+                  <span>
+                    {subStatus.isExpired
+                      ? `Subscription Expired - Renew "${currentAddonObj.name[lang]}"`
+                      : `Activate "${currentAddonObj.name[lang]}" Standalone or Bundled`}
+                  </span>
+                </div>
+                <p className="text-xs font-mono tabular-nums text-zinc-500">
+                  Monthly: LKR 299.00 | Half an Year: LKR 1,299.00 | Annual: LKR 2,499.00 - Works with 0 Primary Desks
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={addonBusy}
+                onClick={() => handleToggleSingleAddon(currentAddonObj.id)}
+                className="rounded-lg bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-mono tabular-nums font-semibold text-white dark:text-zinc-950 hover:opacity-90"
+              >
+                {`Activate Standalone Now (LKR ${ADDON_PRICES_LKR[currentAddonObj.id][cycle].toLocaleString()}.00)`}
+              </button>
+            </div>
+          )}
         </div>
       </section>
 
@@ -1640,7 +1831,7 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
                         className="inline-flex items-center gap-1 rounded border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-semibold"
                       >
                         <Download className="h-3 w-3" />
-                        <span>Brief (.pdf)</span>
+                        <span>Brief</span>
                       </button>
                     </div>
                   )}

@@ -2,7 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import express from 'express';
-import { and, desc, eq, ilike, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, ilike, or, sql } from 'drizzle-orm';
 import { createServer as createViteServer } from 'vite';
 import { db } from './src/db/index.ts';
 import {
@@ -27,6 +27,7 @@ import {
   translationJobs,
   userUploads,
   users,
+  userFrequentQuestions,
   verifiedLegalDirectory,
   wrongAnswerFlags,
 } from './src/db/schema.ts';
@@ -47,12 +48,29 @@ import {
   generatePublicDocumentPack,
   generateStandaloneDocument,
   heuristicAreaClassify,
+  lookupDistrictBaslAttorneys,
   queryUploadedDocumentRAG,
   regenerateSinglePublicDoc,
   runPremiumDeskAssist,
   summarizeUploadedDocument,
   translateLegalText,
+  translatePublicSections,
+  type TranslatablePublicSectionsPayload,
 } from './src/lib/gemini.ts';
+import {
+  ADDON_PRICES_LKR,
+  BILLING_CYCLES,
+  computePlanTotals,
+  getSubscriptionStatus,
+  isValidAddonCode,
+  isValidBillingCycle,
+  isValidPrimaryDesk,
+  resolveDistrictCoords,
+  resolveNearestDistrictFromCoords,
+  type AddonCode,
+  type BillingCycle,
+  type PrimaryDeskCode,
+} from './src/lib/pricing-and-districts.ts';
 import { runPythonEngine } from './src/lib/python-bridge.ts';
 import {
   AuthRequest,
@@ -103,20 +121,6 @@ function getFieldByLang<T extends Record<string, unknown>>(
   return typeof fallback === 'string' ? fallback : '';
 }
 
-const PREMIUM_PLAN_PRICES_LKR: Record<string, number> = {
-  monthly: 1550,
-  half_year: 7550,
-  annual: 14950,
-};
-
-const PREMIUM_ADDON_PRICES_LKR: Record<string, number> = {
-  doc_reader: 500,
-  doc_generator: 1000,
-  doc_translator: 2000,
-  phrase_translator: 500,
-  legal_dictionary: 500,
-};
-
 function cleanDash(value: string): string {
   return value.replace(/\u2014|\u2013/g, '-');
 }
@@ -132,15 +136,91 @@ function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): nu
   return Number((R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))).toFixed(1));
 }
 
-const requirePremium = (req: AuthRequest, res: express.Response, next: express.NextFunction) => {
-  if (!req.dbUser || req.dbUser.subscriptionTier !== 'premium') {
+const requireDesk =
+  (desk: PrimaryDeskCode) =>
+  (req: AuthRequest, res: express.Response, next: express.NextFunction) => {
+    if (!req.dbUser) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const status = getSubscriptionStatus(req.dbUser);
+    if (status.isExpired) {
+      return res.status(403).json({
+        error: 'Your Premium subscription has expired. Renew your plan to restore workspace access.',
+        code: 'SUBSCRIPTION_EXPIRED',
+      });
+    }
+    if (!status.activeDesks.includes(desk)) {
+      return res.status(403).json({
+        error: `Activate the "${desk}" Primary Desk in your Premium subscription to use this workspace.`,
+        code: 'PRIMARY_DESK_REQUIRED',
+      });
+    }
+    next();
+  };
+
+const requireAnyDesk = (req: AuthRequest, res: express.Response, next: express.NextFunction) => {
+  if (!req.dbUser) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  const status = getSubscriptionStatus(req.dbUser);
+  if (status.isExpired) {
     return res.status(403).json({
-      error: 'Activate a Neethi Premium Plan to unlock this professional workspace.',
-      code: 'PREMIUM_PLAN_REQUIRED',
+      error: 'Your Premium subscription has expired. Renew your plan to continue.',
+      code: 'SUBSCRIPTION_EXPIRED',
+    });
+  }
+  if (status.activeDesks.length === 0) {
+    return res.status(403).json({
+      error: 'Select at least one Primary Desk to access desk workspaces.',
+      code: 'PRIMARY_DESK_REQUIRED',
     });
   }
   next();
 };
+
+const requireAddon =
+  (addon: AddonCode) =>
+  (req: AuthRequest, res: express.Response, next: express.NextFunction) => {
+    if (!req.dbUser) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const status = getSubscriptionStatus(req.dbUser);
+    if (status.isExpired) {
+      return res.status(403).json({
+        error: 'Your add-on subscription has expired. Renew to restore tool access.',
+        code: 'SUBSCRIPTION_EXPIRED',
+      });
+    }
+    if (!status.activeAddons.includes(addon)) {
+      return res.status(403).json({
+        error: `Activate this standalone or bundled Add-On (${addon}) to use this tool.`,
+        code: 'ADDON_REQUIRED',
+      });
+    }
+    next();
+  };
+
+const requireAnyAddon =
+  (addonsList: AddonCode[]) =>
+  (req: AuthRequest, res: express.Response, next: express.NextFunction) => {
+    if (!req.dbUser) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const status = getSubscriptionStatus(req.dbUser);
+    if (status.isExpired) {
+      return res.status(403).json({
+        error: 'Your add-on subscription has expired. Renew to restore tool access.',
+        code: 'SUBSCRIPTION_EXPIRED',
+      });
+    }
+    if (!addonsList.some((a) => status.activeAddons.includes(a))) {
+      return res.status(403).json({
+        error: 'Activate a Translator Add-On (standalone or bundled) to access this feature.',
+        code: 'ADDON_REQUIRED',
+      });
+    }
+    next();
+  };
 
 // ---------------- AUTHENTICATION (NEETHI NATIVE + GOOGLE SESSION) ----------------
 
@@ -153,6 +233,7 @@ app.post('/api/auth/register', async (req, res) => {
       email,
       contactPhone,
       contactAddress,
+      permanentDistrict,
       password,
       confirmPassword,
       preferredLang = 'en',
@@ -163,6 +244,7 @@ app.post('/api/auth/register', async (req, res) => {
       email?: string;
       contactPhone?: string;
       contactAddress?: string;
+      permanentDistrict?: string;
       password?: string;
       confirmPassword?: string;
       preferredLang?: string;
@@ -186,6 +268,7 @@ app.post('/api/auth/register', async (req, res) => {
     if (!contactAddress?.trim() || contactAddress.trim().length < 5) {
       return res.status(400).json({ error: 'Please provide a valid postal/contact address.' });
     }
+    const districtEntry = resolveDistrictCoords(permanentDistrict || 'Colombo') || resolveDistrictCoords('Colombo')!;
     if (!password || password.length < 8) {
       return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
     }
@@ -206,6 +289,9 @@ app.post('/api/auth/register', async (req, res) => {
       email: cleanEmail,
       contactPhone: contactPhone || '',
       contactAddress: contactAddress || '',
+      permanentDistrict: districtEntry.nameEn,
+      permanentLat: districtEntry.lat,
+      permanentLng: districtEntry.lng,
       password,
       preferredLang: lang,
     });
@@ -309,6 +395,56 @@ app.get('/api/me', requireAuth, async (req: AuthRequest, res) => {
   try {
     await initCorpusOnce();
     const user = req.dbUser!;
+    const subStatus = getSubscriptionStatus(user);
+
+    // Emit deduplicated Bell notifications when subscription approaches 7-day expiry or expires
+    if (subStatus.hasAnyModule && subStatus.expiresAtIso) {
+      const expiresDate = new Date(subStatus.expiresAtIso);
+      const sevenDayCutoff = new Date(expiresDate.getTime() - 7 * 86_400_000);
+
+      if (subStatus.isExpired) {
+        const existingExpired = await db
+          .select({ id: notifications.id })
+          .from(notifications)
+          .where(
+            and(
+              eq(notifications.userUid, user.uid),
+              eq(notifications.kind, 'subscription_expiry_expired'),
+              gte(notifications.createdAt, expiresDate)
+            )
+          )
+          .limit(1);
+        if (existingExpired.length === 0) {
+          await db.insert(notifications).values({
+            userUid: user.uid,
+            title: 'Subscription Expired - Renew Premium Modules',
+            body: `Your ${BILLING_CYCLES[subStatus.cycle].labelEn} plan expired on ${subStatus.expiresAtIso.slice(0, 10)}. Renew in Premium Tier to restore your active Primary Desks and Add-ons.`,
+            kind: 'subscription_expiry_expired',
+          });
+        }
+      } else if (subStatus.isExpiringSoon) {
+        const existingReminder = await db
+          .select({ id: notifications.id })
+          .from(notifications)
+          .where(
+            and(
+              eq(notifications.userUid, user.uid),
+              eq(notifications.kind, 'subscription_expiry'),
+              gte(notifications.createdAt, sevenDayCutoff)
+            )
+          )
+          .limit(1);
+        if (existingReminder.length === 0) {
+          await db.insert(notifications).values({
+            userUid: user.uid,
+            title: `Subscription Expiring in ${subStatus.daysRemaining} Day(s)`,
+            body: `Your ${BILLING_CYCLES[subStatus.cycle].labelEn} subscription (${subStatus.activeDesks.length} desk(s), ${subStatus.activeAddons.length} add-on(s)) expires on ${subStatus.expiresAtIso.slice(0, 10)}. Renew early to avoid interruption.`,
+            kind: 'subscription_expiry',
+          });
+        }
+      }
+    }
+
     const payments = await db
       .select()
       .from(paymentTransactions)
@@ -320,11 +456,27 @@ app.get('/api/me', requireAuth, async (req: AuthRequest, res) => {
       ...toSafeUserDto(user),
       unlimitedQueries: true,
       dailyTokenLimit: null,
+      subscriptionStatus: subStatus,
       recentPayments: payments,
     });
   } catch (error) {
     console.error('/api/me error:', error);
     res.status(500).json({ error: 'Unable to load user profile.' });
+  }
+});
+
+app.post('/api/me/ack-expiry-notice', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const [updated] = await db
+      .update(users)
+      .set({ expiryNoticeAckAt: new Date() })
+      .where(eq(users.uid, uid))
+      .returning();
+    res.json(updated ? toSafeUserDto(updated) : null);
+  } catch (error) {
+    console.error('POST /api/me/ack-expiry-notice error:', error);
+    res.status(500).json({ error: 'Unable to acknowledge expiry notice.' });
   }
 });
 
@@ -338,6 +490,7 @@ app.patch('/api/me', requireAuth, async (req: AuthRequest, res) => {
       lastName,
       contactPhone,
       contactAddress,
+      permanentDistrict,
       consentGranted,
       consentType,
     } = req.body as {
@@ -347,6 +500,7 @@ app.patch('/api/me', requireAuth, async (req: AuthRequest, res) => {
       lastName?: string;
       contactPhone?: string;
       contactAddress?: string;
+      permanentDistrict?: string;
       consentGranted?: boolean;
       consentType?: string;
     };
@@ -366,6 +520,14 @@ app.patch('/api/me', requireAuth, async (req: AuthRequest, res) => {
     }
     if (typeof contactAddress === 'string') {
       updates.contactAddress = contactAddress.trim().slice(0, 240);
+    }
+    if (typeof permanentDistrict === 'string' && permanentDistrict.trim()) {
+      const resolved = resolveDistrictCoords(permanentDistrict);
+      if (resolved) {
+        updates.permanentDistrict = resolved.nameEn;
+        updates.permanentLat = resolved.lat;
+        updates.permanentLng = resolved.lng;
+      }
     }
     if (typeof displayName === 'string' && displayName.trim()) {
       updates.displayName = displayName.trim().slice(0, 120);
@@ -537,8 +699,10 @@ app.post('/api/public/ask', optionalAuth, async (req: AuthRequest, res) => {
       : heuristicAreaClassify(query.trim());
     const defaultArea = allAreas.find((a) => a.areaSlug === predictedSlug) || allAreas[0];
 
-    const lawRows = await db.select().from(primaryLegislation).limit(8);
-    const caseRows = await db.select().from(caseReports).limit(6);
+    const lawRows = await db.select().from(primaryLegislation);
+    const provisionRows = await db.select().from(legislationProvisions);
+    const caseRows = await db.select().from(caseReports);
+    const actNumberById = new globalThis.Map(lawRows.map((l) => [l.id, l.actNumber]));
 
     const result = await askSecondBrain({
       query: query.trim(),
@@ -557,6 +721,13 @@ app.post('/api/public/ask', optionalAuth, async (req: AuthRequest, res) => {
         summary: getFieldByLang(l as unknown as Record<string, unknown>, 'summary', lang),
         dateChecked: l.dateChecked,
       })),
+      retrievedProvisions: provisionRows.map((p) => ({
+        actNumber: actNumberById.get(p.legislationId) || `Statute #${p.legislationId}`,
+        provisionNumber: p.provisionNumber,
+        title: getFieldByLang(p as unknown as Record<string, unknown>, 'title', lang),
+        text: getFieldByLang(p as unknown as Record<string, unknown>, 'text', lang),
+        effectiveFrom: p.effectiveFrom,
+      })),
       retrievedCases: caseRows.map((c) => ({
         citation: c.citation,
         caseName: c.caseName,
@@ -568,11 +739,22 @@ app.post('/api/public/ask', optionalAuth, async (req: AuthRequest, res) => {
         authorityName: getFieldByLang(defaultArea as unknown as Record<string, unknown>, 'authorityName', lang),
         authorityContact: defaultArea.authorityContact,
         deadlineRule: getFieldByLang(defaultArea as unknown as Record<string, unknown>, 'deadlineRule', lang),
-        statutes: defaultArea.primaryStatutes,
+        statutes: Array.from(
+          new Set([
+            ...(defaultArea.primaryStatutes || []),
+            ...allAreas.flatMap((a) => a.primaryStatutes || []),
+          ])
+        ).slice(0, 24),
       },
       imageBase64,
       imageMimeType,
     });
+
+    if (!result.whatHappened?.trim() || !result.yourRights?.trim() || !result.remedies?.length) {
+      return res.status(502).json({
+        error: 'Legal analysis response was incomplete. Please retry in a few seconds.',
+      });
+    }
 
     const resolvedArea =
       allAreas.find((a) => a.areaSlug === result.detectedAreaSlug) || defaultArea;
@@ -584,6 +766,39 @@ app.post('/api/public/ask', optionalAuth, async (req: AuthRequest, res) => {
         .update(users)
         .set({ dailyTokensUsed: req.dbUser.dailyTokensUsed + 1 })
         .where(eq(users.uid, req.dbUser.uid));
+    }
+
+    // Store anonymized popular question pattern (no PII) for User's Frequently Asked Questions
+    const cleanSnippet = cleanDash(query.trim().replace(/\s+/g, ' ').slice(0, 140));
+    if (cleanSnippet.length >= 12) {
+      try {
+        const userDistrict = req.dbUser?.permanentDistrict || 'Colombo';
+        const dCoords = resolveDistrictCoords(userDistrict) || { lat: 6.9271, lng: 79.8612 };
+        const [existingFaq] = await db
+          .select()
+          .from(userFrequentQuestions)
+          .where(ilike(userFrequentQuestions.questionEn, cleanSnippet))
+          .limit(1);
+        if (existingFaq) {
+          await db
+            .update(userFrequentQuestions)
+            .set({ askCount: existingFaq.askCount + 1, lastAskedAt: new Date() })
+            .where(eq(userFrequentQuestions.id, existingFaq.id));
+        } else {
+          await db.insert(userFrequentQuestions).values({
+            areaSlug: resolvedArea.areaSlug,
+            district: userDistrict,
+            lat: dCoords.lat,
+            lng: dCoords.lng,
+            questionEn: cleanSnippet,
+            questionSi: cleanSnippet,
+            questionTa: cleanSnippet,
+            askCount: 1,
+          });
+        }
+      } catch {
+        // non-blocking analytics update
+      }
     }
 
     res.json({
@@ -605,6 +820,176 @@ app.post('/api/public/ask', optionalAuth, async (req: AuthRequest, res) => {
     console.error('/api/public/ask error:', error);
     const msg = error instanceof Error ? error.message : 'Unable to query legal Second Brain.';
     res.status(geminiErrorStatus(error)).json({ error: msg });
+  }
+});
+
+app.get('/api/public/faqs', optionalAuth, async (req: AuthRequest, res) => {
+  try {
+    await initCorpusOnce();
+    const lang = typeof req.query.lang === 'string' && ['en', 'si', 'ta'].includes(req.query.lang)
+      ? req.query.lang
+      : 'en';
+    const areaRows = await db.select().from(rightsMaps).orderBy(rightsMaps.sortOrder);
+    const areaBySlug = new globalThis.Map(areaRows.map((a) => [a.areaSlug, a]));
+
+    const recommendedFaqs = areaRows.flatMap((area) => {
+      const areaName = getFieldByLang(area as unknown as Record<string, unknown>, 'name', lang);
+      return (area.faqs || []).map((f, idx) => ({
+        id: `rec-${area.areaSlug}-${idx}`,
+        areaSlug: area.areaSlug,
+        areaName,
+        question: lang === 'si' ? f.qSi : lang === 'ta' ? f.qTa : f.qEn,
+        answer: lang === 'si' ? f.aSi : lang === 'ta' ? f.aTa : f.aEn,
+        source: 'recommended' as const,
+      }));
+    });
+
+    const userFaqItems: Array<{
+      id: string;
+      areaSlug: string;
+      areaName: string;
+      question: string;
+      answer: string;
+      source: 'my_history' | 'popular_citizen';
+    }> = [];
+    const seen = new Set<string>();
+
+    if (req.dbUser) {
+      const myMatters = await db
+        .select({
+          id: matters.id,
+          areaSlug: matters.areaSlug,
+          enquiryText: matters.enquiryText,
+          title: matters.title,
+        })
+        .from(matters)
+        .where(eq(matters.userUid, req.dbUser.uid))
+        .orderBy(desc(matters.updatedAt))
+        .limit(8);
+
+      for (const m of myMatters) {
+        const qText = cleanDash((m.enquiryText || m.title || '').trim().slice(0, 140));
+        const key = qText.toLowerCase();
+        if (qText.length >= 6 && !seen.has(key)) {
+          seen.add(key);
+          const area = areaBySlug.get(m.areaSlug);
+          userFaqItems.push({
+            id: `my-${m.id}`,
+            areaSlug: m.areaSlug,
+            areaName: area ? getFieldByLang(area as unknown as Record<string, unknown>, 'name', lang) : m.areaSlug,
+            question: qText,
+            answer: '',
+            source: 'my_history',
+          });
+        }
+      }
+    }
+
+    const popularRows = await db
+      .select()
+      .from(userFrequentQuestions)
+      .orderBy(desc(userFrequentQuestions.askCount), desc(userFrequentQuestions.lastAskedAt))
+      .limit(12);
+
+    for (const p of popularRows) {
+      const qText = cleanDash(
+        (lang === 'si' ? p.questionSi : lang === 'ta' ? p.questionTa : p.questionEn).trim()
+      );
+      const key = qText.toLowerCase();
+      if (qText.length >= 6 && !seen.has(key)) {
+        seen.add(key);
+        const area = areaBySlug.get(p.areaSlug);
+        userFaqItems.push({
+          id: `pop-${p.id}`,
+          areaSlug: p.areaSlug,
+          areaName: area ? getFieldByLang(area as unknown as Record<string, unknown>, 'name', lang) : p.areaSlug,
+          question: qText,
+          answer: '',
+          source: 'popular_citizen',
+        });
+      }
+    }
+
+    // Supplement with curated citizen inquiry templates if user/popular list is initially sparse
+    const fallbackCitizenTemplates: Array<{
+      slug: string;
+      en: string;
+      si: string;
+      ta: string;
+    }> = [
+      {
+        slug: 'labor-laws',
+        en: 'Employer terminated my employment without notice and withheld EPF/gratuity payments.',
+        si: 'දැනුම්දීමකින් තොරව මගේ සේවය අවසන් කර EPF සහ පාරිතෝෂික මුදල් රඳවාගෙන ඇත.',
+        ta: 'அறிவிப்பின்றி பணிநீக்கம் செய்து EPF மற்றும் பணிக்கொடைத் தொகையை நிறுத்தி வைத்துள்ளனர்.',
+      },
+      {
+        slug: 'consumer-affairs',
+        en: 'Seller refused warranty repair or cash refund for a defective electrical appliance within warranty.',
+        si: 'වගකීම් කාලය තුළ දෝෂ සහිත විදුලි උපකරණයක් අලුත්වැඩියා කිරීම හෝ මුදල් ආපසු දීම ප්‍රතික්ෂේප කළේය.',
+        ta: 'உத்தரவாத காலத்திற்குள் பழுதான மின் சாதனத்திற்கு பழுதுபார்ப்பு அல்லது பணம் திருப்பித் தர மறுக்கப்பட்டது.',
+      },
+      {
+        slug: 'land-laws',
+        en: 'Neighbour encroached onto my surveyed residential boundary and erected a fence without consent.',
+        si: 'අසල්වැසියෙකු මගේ මැනුම් කළ ඉඩමේ මායිම ආක්‍රමණය කර අනවසරයෙන් වැටක් ඉදිකර ඇත.',
+        ta: 'அண்டை வீட்டார் எனது அளவீடு செய்யப்பட்ட காணியின் எல்லையை ஆக்கிரமித்து வேலி அமைத்துள்ளார்.',
+      },
+      {
+        slug: 'financial-matters',
+        en: 'Cheque issued for settled goods was dishonoured due to insufficient funds.',
+        si: 'සැපයූ භාණ්ඩ සඳහා ලබා දුන් චෙක්පත ගිණුමේ මුදල් නොමැති වීමෙන් අගරු විය.',
+        ta: 'வழங்கிய பொருட்களுக்கான காசோலை கணக்கில் பணம் இல்லாததால் மறுக்கப்பட்டது.',
+      },
+    ];
+
+    for (const tpl of fallbackCitizenTemplates) {
+      if (userFaqItems.length >= 8) break;
+      const qText = lang === 'si' ? tpl.si : lang === 'ta' ? tpl.ta : tpl.en;
+      if (!seen.has(qText.toLowerCase())) {
+        seen.add(qText.toLowerCase());
+        const area = areaBySlug.get(tpl.slug);
+        userFaqItems.push({
+          id: `cit-${tpl.slug}`,
+          areaSlug: tpl.slug,
+          areaName: area ? getFieldByLang(area as unknown as Record<string, unknown>, 'name', lang) : tpl.slug,
+          question: qText,
+          answer: '',
+          source: 'popular_citizen',
+        });
+      }
+    }
+
+    res.json({
+      userFaqs: userFaqItems.slice(0, 10),
+      recommendedFaqs,
+    });
+  } catch (error) {
+    console.error('GET /api/public/faqs error:', error);
+    res.status(500).json({ error: 'Unable to load sample legal questions.' });
+  }
+});
+
+app.post('/api/public/translate-sections', optionalAuth, async (req, res) => {
+  try {
+    const { targetLanguage, payload } = req.body as {
+      targetLanguage?: string;
+      payload?: TranslatablePublicSectionsPayload;
+    };
+    const lang = targetLanguage && ['en', 'si', 'ta'].includes(targetLanguage) ? targetLanguage : 'en';
+    if (!payload) {
+      return res.status(400).json({ error: 'Translation payload is required.' });
+    }
+    const translated = await translatePublicSections({
+      targetLanguage: lang,
+      payload,
+    });
+    res.json({ language: lang, translated });
+  } catch (error) {
+    console.error('POST /api/public/translate-sections error:', error);
+    res.status(geminiErrorStatus(error)).json({
+      error: error instanceof Error ? error.message : 'Unable to translate sections.',
+    });
   }
 });
 
@@ -745,6 +1130,10 @@ app.patch('/api/matters/:id', requireAuth, async (req: AuthRequest, res) => {
     if (!existing) return res.status(404).json({ error: 'Matter not found.' });
 
     const {
+      areaSlug,
+      language,
+      title,
+      aiResponseJson,
       sentConfirmed,
       sentChannel,
       status,
@@ -762,6 +1151,10 @@ app.patch('/api/matters/:id', requireAuth, async (req: AuthRequest, res) => {
       authorityAccountJson,
       milestonesJson,
     } = req.body as {
+      areaSlug?: string;
+      language?: string;
+      title?: string;
+      aiResponseJson?: Record<string, unknown>;
       sentConfirmed?: boolean;
       sentChannel?: string;
       status?: string;
@@ -811,7 +1204,7 @@ app.patch('/api/matters/:id', requireAuth, async (req: AuthRequest, res) => {
       await db.insert(notifications).values({
         userUid: uid,
         matterId,
-        title: `${existing.trackingRef} Pathway Updated`,
+        title: 'Filing Pathway Updated',
         body: `Complaint switched to the ${pathwayMode === 'online' ? 'Online' : 'Offline'} filing pathway.`,
         kind: 'pathway_update',
       });
@@ -820,6 +1213,10 @@ app.patch('/api/matters/:id', requireAuth, async (req: AuthRequest, res) => {
     const [updated] = await db
       .update(matters)
       .set({
+        ...(typeof areaSlug === 'string' && areaSlug.trim() ? { areaSlug: areaSlug.trim() } : {}),
+        ...(typeof language === 'string' && ['en', 'si', 'ta'].includes(language) ? { language } : {}),
+        ...(typeof title === 'string' && title.trim() ? { title: cleanDash(title.trim().slice(0, 160)) } : {}),
+        ...(aiResponseJson && typeof aiResponseJson === 'object' ? { aiResponseJson } : {}),
         ...(typeof sentConfirmed === 'boolean' ? { sentConfirmed } : {}),
         ...(typeof sentChannel === 'string' ? { sentChannel } : {}),
         ...(typeof status === 'string' ? { status } : {}),
@@ -845,6 +1242,27 @@ app.patch('/api/matters/:id', requireAuth, async (req: AuthRequest, res) => {
   } catch (error) {
     console.error('PATCH /api/matters/:id error:', error);
     res.status(500).json({ error: 'Failed to update matter.' });
+  }
+});
+
+app.delete('/api/matters/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const matterId = parsePositiveIntId(req.params.id);
+    if (!matterId) return res.status(400).json({ error: 'Invalid matter ID.' });
+    const uid = req.user!.uid;
+
+    const deleted = await db
+      .delete(matters)
+      .where(and(eq(matters.id, matterId), eq(matters.userUid, uid)))
+      .returning({ id: matters.id });
+
+    if (!deleted.length) {
+      return res.status(404).json({ error: 'Complaint record not found.' });
+    }
+    res.json({ deleted: true, id: matterId });
+  } catch (error) {
+    console.error('DELETE /api/matters/:id error:', error);
+    res.status(500).json({ error: 'Failed to delete complaint record.' });
   }
 });
 
@@ -887,7 +1305,7 @@ app.post('/api/public/matters/:id/end-action', requireAuth, async (req: AuthRequ
     await db.insert(notifications).values({
       userUid: uid,
       matterId,
-      title: `${existing.trackingRef} - Inquiry Saved`,
+      title: 'Inquiry Saved to History',
       body: 'Your legal rights analysis has been saved under Complaint History.',
       kind: 'info_completed',
     });
@@ -982,7 +1400,7 @@ app.post('/api/public/matters/:id/regenerate-doc', requireAuth, async (req: Auth
       {
         id: `ms-${Date.now()}`,
         stage: 'doc_revised',
-        label: `Document Revised (LKR 0) - ${targetDoc.title}`,
+        label: `Document Revised - ${targetDoc.title}`,
         note: instruction.trim().slice(0, 160),
         timestamp: nowIso,
         source: 'user',
@@ -1019,6 +1437,8 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
     areaSlug,
     userFacts,
     plan,
+    cycle,
+    primaryDesks,
     addons,
   } = req.body as {
     purpose: 'public_doc_attempt' | 'premium_subscription';
@@ -1026,7 +1446,9 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
     paymentMethod?: string;
     language?: string;
     areaSlug?: string;
-    plan?: 'monthly' | 'half_year' | 'annual';
+    plan?: BillingCycle;
+    cycle?: BillingCycle;
+    primaryDesks?: string[];
     addons?: string[];
     userFacts?: {
       complainantName: string;
@@ -1044,16 +1466,22 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
     await initCorpusOnce();
 
     if (purpose === 'premium_subscription') {
-      const selectedPlan = plan && PREMIUM_PLAN_PRICES_LKR[plan] ? plan : 'monthly';
-      const validAddons = Array.isArray(addons)
-        ? addons.filter((code) => Boolean(PREMIUM_ADDON_PRICES_LKR[code]))
-        : [];
-      const baseAmount = PREMIUM_PLAN_PRICES_LKR[selectedPlan];
-      const addonsAmount = validAddons.reduce(
-        (sum, code) => sum + (PREMIUM_ADDON_PRICES_LKR[code] || 0),
-        0
+      const rawCycle = cycle ?? plan;
+      const selectedCycle: BillingCycle = isValidBillingCycle(rawCycle) ? rawCycle : 'monthly';
+      const validDesks = Array.isArray(primaryDesks) ? primaryDesks.filter(isValidPrimaryDesk) : [];
+      const validAddons = Array.isArray(addons) ? addons.filter(isValidAddonCode) : [];
+
+      if (validDesks.length === 0 && validAddons.length === 0) {
+        return res.status(400).json({
+          error: 'Select at least one Primary Desk or standalone Add-on module before proceeding to checkout.',
+        });
+      }
+
+      const totals = computePlanTotals(selectedCycle, validDesks, validAddons);
+      const startedAt = new Date();
+      const expiresAt = new Date(
+        startedAt.getTime() + BILLING_CYCLES[selectedCycle].days * 86_400_000
       );
-      const totalLkr = baseAmount + addonsAmount;
       const gatewayRef = `PRO-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
       const [tx] = await db
@@ -1063,7 +1491,7 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
           matterId: null,
           purpose: 'premium_subscription',
           attemptNumber: 1,
-          amountLkr: totalLkr,
+          amountLkr: totals.totalLkr,
           gatewayRef,
           paymentMethod,
           status: 'paid',
@@ -1074,26 +1502,35 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
         .update(users)
         .set({
           subscriptionTier: 'premium',
-          premiumPlan: selectedPlan,
-          activeAddonsJson: validAddons,
-          role: 'lawyer',
+          premiumPlan: selectedCycle,
+          activePrimaryDesksJson: totals.primaryDesks,
+          activeAddonsJson: totals.addons,
+          subscriptionStartedAt: startedAt,
+          subscriptionExpiresAt: expiresAt,
+          expiryNoticeAckAt: null,
+          role: totals.primaryDesks.length > 0 ? 'lawyer' : req.dbUser?.role || 'citizen',
         })
         .where(eq(users.uid, uid))
         .returning();
 
       await db.insert(notifications).values({
         userUid: uid,
-        title: `Premium Tier Activated (${selectedPlan.replace('_', '-')})`,
-        body: `Subscription (${baseAmount.toLocaleString()} LKR) and ${validAddons.length} add-on(s) active. Total: ${totalLkr.toLocaleString()} LKR (Ref: ${gatewayRef}).`,
+        title: `Subscription Activated - ${BILLING_CYCLES[selectedCycle].labelEn} (${totals.totalLkr.toLocaleString()} LKR)`,
+        body: `Active through ${expiresAt.toISOString().slice(0, 10)} - ${totals.primaryDesks.length} Primary Desk(s) (LKR ${totals.desksSubtotalLkr.toLocaleString()}) and ${totals.addons.length} Add-on(s) (LKR ${totals.addonsSubtotalLkr.toLocaleString()}). Ref: ${gatewayRef}.`,
         kind: 'premium_activation',
       });
 
       return res.json({
         transaction: tx,
         user: updatedUser ? toSafeUserDto(updatedUser) : null,
-        totalLkr,
-        plan: selectedPlan,
-        addons: validAddons,
+        totalLkr: totals.totalLkr,
+        desksSubtotalLkr: totals.desksSubtotalLkr,
+        addonsSubtotalLkr: totals.addonsSubtotalLkr,
+        plan: selectedCycle,
+        cycle: selectedCycle,
+        primaryDesks: totals.primaryDesks,
+        addons: totals.addons,
+        subscriptionExpiresAt: expiresAt.toISOString(),
         refunded: false,
       });
     }
@@ -1192,9 +1629,9 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
             id: `ms-${Date.now()}`,
             stage: 'docs_unlocked',
             label: alreadyUnlocked
-              ? 'Complaint Document Pack Regenerated (LKR 0)'
+              ? 'Complaint Document Pack Regenerated'
               : 'LKR 500 Paid - Full Document Pack Ready for Verification',
-            note: `${docPack.length} official documents prepared in Step 5.`,
+            note: `${docPack.length} official documents prepared in Complaint Document Pack.`,
             timestamp: new Date().toISOString(),
             source: 'system',
           },
@@ -1220,8 +1657,8 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
         await db.insert(notifications).values({
           userUid: uid,
           matterId: existingMatter.id,
-          title: `${existingMatter.trackingRef} - Document Pack Ready`,
-          body: `${docPack.length} documents generated. Verify every document in Step 5 before PDF download or filing.`,
+          title: 'Complaint Document Pack Ready',
+          body: `${docPack.length} official documents prepared. Verify every document before downloading or filing.`,
           kind: 'payment_unlock',
         });
       }
@@ -1247,7 +1684,7 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
           await db.insert(notifications).values({
             userUid: uid,
             matterId: existingMatter.id,
-            title: `${existingMatter.trackingRef} Auto-Refund Logged`,
+            title: 'Auto-Refund Logged',
             body: `LKR 500 payment (${gatewayRef}) was automatically marked REFUNDED because document generation failed.`,
             kind: 'refund',
           });
@@ -1356,7 +1793,7 @@ app.post('/api/public/matters/:id/dispatch-email', requireAuth, async (req: Auth
       return res.status(400).json({ error: 'A valid recipient authority email address is required.' });
     }
 
-    const finalSubject = cleanDash(subject?.trim() || `[${matter.trackingRef}] ${matter.title}`);
+    const finalSubject = cleanDash(subject?.trim() || `Official Submission: ${matter.title}`);
     const finalBody = cleanDash(bodyText?.trim() || matter.documentDraftText || matter.enquiryText);
     const gmailToken = String(req.headers['x-gmail-token'] || '').trim();
 
@@ -1455,7 +1892,7 @@ app.post('/api/public/matters/:id/dispatch-email', requireAuth, async (req: Auth
     await db.insert(notifications).values({
       userUid: uid,
       matterId,
-      title: `${matter.trackingRef} Complaint Dispatched`,
+      title: 'Complaint Dispatched',
       body: `Sent to ${toEmail.trim()} via ${dispatchMode === 'gmail_oauth' ? 'Gmail' : 'Reply-To Courier'}. Follow-up tracking is now active.`,
       kind: 'dispatch',
     });
@@ -1542,7 +1979,7 @@ app.post('/api/public/matters/:id/dispatch-channel', requireAuth, async (req: Au
     await db.insert(notifications).values({
       userUid: uid,
       matterId,
-      title: `${matter.trackingRef} - ${channel === 'whatsapp' ? 'WhatsApp' : 'Portal'} Dispatch Logged`,
+      title: `${channel === 'whatsapp' ? 'WhatsApp' : 'Portal'} Dispatch Logged`,
       body: cleanDash(label),
       kind: 'dispatch',
     });
@@ -1620,7 +2057,7 @@ app.post('/api/public/matters/:id/check-gmail-replies', requireAuth, async (req:
       await db.insert(notifications).values({
         userUid: uid,
         matterId,
-        title: `${matter.trackingRef} New Gmail Reply`,
+        title: 'New Authority Gmail Reply',
         body: latestSnippet || 'Authority replied to your dispatched complaint email.',
         kind: 'gmail_reply',
       });
@@ -1690,7 +2127,7 @@ app.post('/api/public/matters/:id/milestone', requireAuth, async (req: AuthReque
     await db.insert(notifications).values({
       userUid: uid,
       matterId,
-      title: `${matter.trackingRef} - ${label.trim()}`,
+      title: label.trim(),
       body: note.trim() || `Complaint status updated to ${nextStatus || stage}.`,
       kind: 'milestone',
     });
@@ -1755,8 +2192,8 @@ app.post('/api/public/matters/:id/complete', requireAuth, async (req: AuthReques
     await db.insert(notifications).values({
       userUid: uid,
       matterId,
-      title: `${matter.trackingRef} Closed (${starRating}/5 Stars)`,
-      body: 'Your complaint summary PDF pack remains available anytime under Downloads & History.',
+      title: `Complaint Closed (${starRating}/5 Stars)`,
+      body: 'Your complaint summary and history remain available anytime under Complaint History.',
       kind: 'completed',
     });
 
@@ -1767,6 +2204,31 @@ app.post('/api/public/matters/:id/complete', requireAuth, async (req: AuthReques
   }
 });
 
+const liveBaslCache = new globalThis.Map<
+  string,
+  {
+    ts: number;
+    entries: Array<{
+      id: string;
+      kind: 'attorney' | 'basl_chamber';
+      name: string;
+      district: string;
+      address: string;
+      phone: string;
+      email: string;
+      website: string;
+      specialties: string[];
+      specialtyMatch: boolean;
+      lat: number;
+      lng: number;
+      distanceKm: number;
+      source: string;
+      sourceUrl?: string;
+    }>;
+    groundingSources: Array<{ title: string; uri: string }>;
+  }
+>();
+
 app.get('/api/public/lawyers-nearby', async (req, res) => {
   try {
     await initCorpusOnce();
@@ -1774,9 +2236,17 @@ app.get('/api/public/lawyers-nearby', async (req, res) => {
     const lng = Number(req.query.lng) || 79.8612;
     const areaSlug = typeof req.query.areaSlug === 'string' ? req.query.areaSlug.trim() : '';
     const lang = typeof req.query.lang === 'string' && ['en', 'si', 'ta'].includes(req.query.lang) ? req.query.lang : 'en';
+    const explicitDistrict = typeof req.query.district === 'string' ? req.query.district.trim() : '';
+    const districtEntry = resolveDistrictCoords(explicitDistrict) || resolveNearestDistrictFromCoords(lat, lng);
+    const resolvedDistrict = districtEntry.nameEn;
 
     const rows = await db.select().from(verifiedLegalDirectory);
-    const ranked = rows
+    // Strict district filtering ONLY - zero out-of-district entries
+    const districtRows = rows.filter(
+      (row) => row.district.trim().toLowerCase() === resolvedDistrict.toLowerCase()
+    );
+
+    const mapped = districtRows
       .map((row) => {
         const distanceKm = haversineKm(lat, lng, row.lat, row.lng);
         const specialtyMatch = areaSlug ? row.areaSlugs.includes(areaSlug) : false;
@@ -1808,8 +2278,67 @@ app.get('/api/public/lawyers-nearby', async (req, res) => {
         return a.distanceKm - b.distanceKm;
       });
 
+    let attorneys = mapped.filter((p) => p.kind !== 'lac_centre');
+    const legalAidCentres = mapped.filter((p) => p.kind === 'lac_centre');
+    let groundingSources: Array<{ title: string; uri: string }> = [];
+
+    // Supplement sparse district counsel strictly within resolvedDistrict via Google Search grounding
+    if (attorneys.length < 3 && process.env.GEMINI_API_KEY) {
+      const cacheKey = `${resolvedDistrict}::${areaSlug || 'all'}::${lang}`;
+      const cached = liveBaslCache.get(cacheKey);
+      if (cached && Date.now() - cached.ts < 30 * 60 * 1000) {
+        attorneys = [
+          ...attorneys,
+          ...cached.entries.filter(
+            (e) => !attorneys.some((a) => a.name.toLowerCase() === e.name.toLowerCase())
+          ),
+        ];
+        groundingSources = cached.groundingSources;
+      } else {
+        try {
+          const [areaRow] = areaSlug
+            ? await db.select().from(rightsMaps).where(eq(rightsMaps.areaSlug, areaSlug)).limit(1)
+            : [];
+          const areaName = areaRow
+            ? getFieldByLang(areaRow as unknown as Record<string, unknown>, 'name', lang)
+            : areaSlug;
+          const live = await lookupDistrictBaslAttorneys({
+            district: resolvedDistrict,
+            areaName,
+            language: lang,
+          });
+          const liveMapped = live.entries.map((item) => ({
+            ...item,
+            specialtyMatch: true,
+            lat: districtEntry.lat,
+            lng: districtEntry.lng,
+            distanceKm: haversineKm(lat, lng, districtEntry.lat, districtEntry.lng),
+            source: 'open_web_basl_lookup',
+          }));
+          liveBaslCache.set(cacheKey, {
+            ts: Date.now(),
+            entries: liveMapped,
+            groundingSources: live.groundingSources,
+          });
+          attorneys = [
+            ...attorneys,
+            ...liveMapped.filter(
+              (e) => !attorneys.some((a) => a.name.toLowerCase() === e.name.toLowerCase())
+            ),
+          ];
+          groundingSources = live.groundingSources;
+        } catch (webErr) {
+          console.warn('Live BASL web lookup skipped:', webErr instanceof Error ? webErr.message : webErr);
+        }
+      }
+    }
+
     res.json({
-      places: ranked,
+      district: resolvedDistrict,
+      attorneys,
+      legalAidCentres,
+      places: [...attorneys, ...legalAidCentres],
+      groundingSources,
       source: 'verified_basl_lac_registry',
     });
   } catch (err) {
@@ -1928,7 +2457,7 @@ app.get('/api/news', async (req, res) => {
 
 // ---------------- PREMIUM TIER: CHAMBER, ADVISOR & SECRETARY (PHASES 01-03) ----------------
 
-app.get('/api/pro/cases', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.get('/api/pro/cases', requireAuth, requireDesk('practice'), async (req: AuthRequest, res) => {
   try {
     const uid = req.user!.uid;
     const cases = await db
@@ -1953,7 +2482,7 @@ app.get('/api/pro/cases', requireAuth, requirePremium, async (req: AuthRequest, 
   }
 });
 
-app.post('/api/pro/cases', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.post('/api/pro/cases', requireAuth, requireDesk('practice'), async (req: AuthRequest, res) => {
   try {
     const uid = req.user!.uid;
     const {
@@ -2002,7 +2531,7 @@ app.post('/api/pro/cases', requireAuth, requirePremium, async (req: AuthRequest,
   }
 });
 
-app.patch('/api/pro/cases/:id', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.patch('/api/pro/cases/:id', requireAuth, requireDesk('practice'), async (req: AuthRequest, res) => {
   try {
     const id = parsePositiveIntId(req.params.id);
     if (!id) return res.status(400).json({ error: 'Invalid case ID.' });
@@ -2040,7 +2569,7 @@ app.patch('/api/pro/cases/:id', requireAuth, requirePremium, async (req: AuthReq
   }
 });
 
-app.post('/api/pro/cases/:id/evidence', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.post('/api/pro/cases/:id/evidence', requireAuth, requireDesk('practice'), async (req: AuthRequest, res) => {
   try {
     const chamberCaseId = parsePositiveIntId(req.params.id);
     if (!chamberCaseId) return res.status(400).json({ error: 'Invalid case ID.' });
@@ -2084,7 +2613,7 @@ app.post('/api/pro/cases/:id/evidence', requireAuth, requirePremium, async (req:
   }
 });
 
-app.delete('/api/pro/cases/:id/evidence/:evId', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.delete('/api/pro/cases/:id/evidence/:evId', requireAuth, requireDesk('practice'), async (req: AuthRequest, res) => {
   try {
     const chamberCaseId = parsePositiveIntId(req.params.id);
     const evId = parsePositiveIntId(req.params.evId);
@@ -2105,7 +2634,7 @@ app.delete('/api/pro/cases/:id/evidence/:evId', requireAuth, requirePremium, asy
   }
 });
 
-app.post('/api/pro/cases/:id/witnesses', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.post('/api/pro/cases/:id/witnesses', requireAuth, requireDesk('practice'), async (req: AuthRequest, res) => {
   try {
     const chamberCaseId = parsePositiveIntId(req.params.id);
     if (!chamberCaseId) return res.status(400).json({ error: 'Invalid case ID.' });
@@ -2146,7 +2675,7 @@ app.post('/api/pro/cases/:id/witnesses', requireAuth, requirePremium, async (req
   }
 });
 
-app.delete('/api/pro/cases/:id/witnesses/:wId', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.delete('/api/pro/cases/:id/witnesses/:wId', requireAuth, requireDesk('practice'), async (req: AuthRequest, res) => {
   try {
     const chamberCaseId = parsePositiveIntId(req.params.id);
     const wId = parsePositiveIntId(req.params.wId);
@@ -2169,7 +2698,7 @@ app.delete('/api/pro/cases/:id/witnesses/:wId', requireAuth, requirePremium, asy
 
 // Python 3.11 Deterministic Engines + AI Advisor & Secretary
 
-app.post('/api/pro/advisor/prescription', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.post('/api/pro/advisor/prescription', requireAuth, requireDesk('practice'), async (req: AuthRequest, res) => {
   try {
     const audit = await runPythonEngine<{
       statuteRef: string;
@@ -2216,7 +2745,7 @@ app.post('/api/pro/advisor/prescription', requireAuth, requirePremium, async (re
   }
 });
 
-app.post('/api/pro/advisor/jurisdiction', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.post('/api/pro/advisor/jurisdiction', requireAuth, requireDesk('practice'), async (req: AuthRequest, res) => {
   try {
     await initCorpusOnce();
     const [chcGazette] = await db
@@ -2254,7 +2783,7 @@ app.post('/api/pro/advisor/jurisdiction', requireAuth, requirePremium, async (re
   }
 });
 
-app.post('/api/pro/advisor/memo', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.post('/api/pro/advisor/memo', requireAuth, requireDesk('practice'), async (req: AuthRequest, res) => {
   try {
     await initCorpusOnce();
     const { language = 'en', caseTitle, legalCategory, facts, prescriptionSummary, jurisdictionSummary } =
@@ -2289,7 +2818,7 @@ app.post('/api/pro/advisor/memo', requireAuth, requirePremium, async (req: AuthR
   }
 });
 
-app.post('/api/pro/secretary/budget', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.post('/api/pro/secretary/budget', requireAuth, requireDesk('practice'), async (req: AuthRequest, res) => {
   try {
     const budget = await runPythonEngine('stamp_budget', req.body);
     res.json(budget);
@@ -2299,7 +2828,7 @@ app.post('/api/pro/secretary/budget', requireAuth, requirePremium, async (req: A
   }
 });
 
-app.post('/api/pro/secretary/pleading', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.post('/api/pro/secretary/pleading', requireAuth, requireDesk('practice'), async (req: AuthRequest, res) => {
   try {
     await initCorpusOnce();
     const {
@@ -2379,7 +2908,7 @@ app.post('/api/pro/secretary/pleading', requireAuth, requirePremium, async (req:
 
 // ---------------- PREMIUM AI PLUGINS: RAG READER, TRANSLATORS ----------------
 
-app.get('/api/pro/plugins/uploads', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.get('/api/pro/plugins/uploads', requireAuth, requireAddon('doc_reader'), async (req: AuthRequest, res) => {
   try {
     const rows = await db
       .select()
@@ -2393,7 +2922,7 @@ app.get('/api/pro/plugins/uploads', requireAuth, requirePremium, async (req: Aut
   }
 });
 
-app.post('/api/pro/plugins/rag-upload', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.post('/api/pro/plugins/rag-upload', requireAuth, requireAddon('doc_reader'), async (req: AuthRequest, res) => {
   try {
     const uid = req.user!.uid;
     const { fileName, text, language = 'en', chamberCaseId } = req.body as {
@@ -2452,7 +2981,7 @@ app.post('/api/pro/plugins/rag-upload', requireAuth, requirePremium, async (req:
   }
 });
 
-app.post('/api/pro/plugins/rag-query', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.post('/api/pro/plugins/rag-query', requireAuth, requireAddon('doc_reader'), async (req: AuthRequest, res) => {
   try {
     const uid = req.user!.uid;
     const { uploadId, question, language = 'en' } = req.body as {
@@ -2500,22 +3029,27 @@ app.post('/api/pro/plugins/rag-query', requireAuth, requirePremium, async (req: 
   }
 });
 
-app.get('/api/pro/plugins/translations', requireAuth, requirePremium, async (req: AuthRequest, res) => {
-  try {
-    const rows = await db
-      .select()
-      .from(translationJobs)
-      .where(eq(translationJobs.userUid, req.user!.uid))
-      .orderBy(desc(translationJobs.createdAt))
-      .limit(20);
-    res.json(rows);
-  } catch (error) {
-    console.error('GET translations error:', error);
-    res.status(500).json({ error: 'Failed to load translation history.' });
+app.get(
+  '/api/pro/plugins/translations',
+  requireAuth,
+  requireAnyAddon(['phrase_translator', 'doc_translator']),
+  async (req: AuthRequest, res) => {
+    try {
+      const rows = await db
+        .select()
+        .from(translationJobs)
+        .where(eq(translationJobs.userUid, req.user!.uid))
+        .orderBy(desc(translationJobs.createdAt))
+        .limit(20);
+      res.json(rows);
+    } catch (error) {
+      console.error('GET translations error:', error);
+      res.status(500).json({ error: 'Failed to load translation history.' });
+    }
   }
-});
+);
 
-app.post('/api/pro/plugins/translate', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.post('/api/pro/plugins/translate', requireAuth, async (req: AuthRequest, res) => {
   try {
     await initCorpusOnce();
     const { text, sourceLang, targetLang, mode = 'phrase' } = req.body as {
@@ -2524,6 +3058,24 @@ app.post('/api/pro/plugins/translate', requireAuth, requirePremium, async (req: 
       targetLang: string;
       mode?: 'document' | 'phrase';
     };
+
+    const requiredAddon: AddonCode = mode === 'document' ? 'doc_translator' : 'phrase_translator';
+    const subStatus = getSubscriptionStatus(req.dbUser!);
+    if (subStatus.isExpired) {
+      return res.status(403).json({
+        error: 'Your add-on subscription has expired. Renew to restore Translator access.',
+        code: 'SUBSCRIPTION_EXPIRED',
+      });
+    }
+    if (!subStatus.activeAddons.includes(requiredAddon)) {
+      return res.status(403).json({
+        error:
+          mode === 'document'
+            ? 'Activate the Legal Document Translator (PDF) add-on (standalone or bundled) to run full document translations.'
+            : 'Activate the Legal Translator add-on (standalone or bundled) to run phrase translations.',
+        code: 'ADDON_REQUIRED',
+      });
+    }
 
     if (!text || !text.trim()) {
       return res.status(400).json({ error: 'Enter legal text to translate.' });
@@ -2573,7 +3125,7 @@ app.post('/api/pro/plugins/translate', requireAuth, requirePremium, async (req: 
   }
 });
 
-app.post('/api/pro/plugins/generate-document', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.post('/api/pro/plugins/generate-document', requireAuth, requireAddon('doc_generator'), async (req: AuthRequest, res) => {
   try {
     await initCorpusOnce();
     const {
@@ -2618,7 +3170,7 @@ app.post('/api/pro/plugins/generate-document', requireAuth, requirePremium, asyn
 
 // ---------------- PREMIUM SPECIALIST DESKS & STUDENT ASSISTANT ----------------
 
-app.get('/api/pro/desk-sessions', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.get('/api/pro/desk-sessions', requireAuth, requireAnyDesk, async (req: AuthRequest, res) => {
   try {
     const uid = req.user!.uid;
     const deskType = typeof req.query.deskType === 'string' ? req.query.deskType : '';
@@ -2642,7 +3194,7 @@ app.get('/api/pro/desk-sessions', requireAuth, requirePremium, async (req: AuthR
   }
 });
 
-app.post('/api/pro/desk-assist', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.post('/api/pro/desk-assist', requireAuth, async (req: AuthRequest, res) => {
   try {
     await initCorpusOnce();
     const uid = req.user!.uid;
@@ -2667,6 +3219,28 @@ app.post('/api/pro/desk-assist', requireAuth, requirePremium, async (req: AuthRe
     if (!['practice_sim', 'corporate', 'banking', 'adr'].includes(deskType)) {
       return res.status(400).json({ error: 'Invalid specialist desk selected.' });
     }
+
+    const deskMap: Record<'practice_sim' | 'corporate' | 'banking' | 'adr', PrimaryDeskCode> = {
+      practice_sim: 'practice',
+      corporate: 'corporate',
+      banking: 'banking',
+      adr: 'adr',
+    };
+    const requiredDesk = deskMap[deskType];
+    const subStatus = getSubscriptionStatus(req.dbUser!);
+    if (subStatus.isExpired) {
+      return res.status(403).json({
+        error: 'Your Premium subscription has expired. Renew your plan to run specialist desks.',
+        code: 'SUBSCRIPTION_EXPIRED',
+      });
+    }
+    if (!subStatus.activeDesks.includes(requiredDesk)) {
+      return res.status(403).json({
+        error: `Activate the "${requiredDesk}" Primary Desk to execute queries in this workspace.`,
+        code: 'PRIMARY_DESK_REQUIRED',
+      });
+    }
+
     if (!facts?.trim() || facts.trim().length < 10) {
       return res.status(400).json({ error: 'Please describe the matter facts or legal instruction.' });
     }
@@ -2708,7 +3282,7 @@ app.post('/api/pro/desk-assist', requireAuth, requirePremium, async (req: AuthRe
   }
 });
 
-app.post('/api/pro/student/ask', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.post('/api/pro/student/ask', requireAuth, requireDesk('study'), async (req: AuthRequest, res) => {
   try {
     await initCorpusOnce();
     const uid = req.user!.uid;
@@ -2760,7 +3334,7 @@ app.post('/api/pro/student/ask', requireAuth, requirePremium, async (req: AuthRe
   }
 });
 
-app.post('/api/pro/plugins/dictionary-lookup', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.post('/api/pro/plugins/dictionary-lookup', requireAuth, requireAddon('legal_dictionary'), async (req: AuthRequest, res) => {
   try {
     const { term, language = 'en' } = req.body as { term?: string; language?: string };
     if (!term?.trim() || term.trim().length < 2) {
@@ -2780,24 +3354,42 @@ app.post('/api/pro/plugins/dictionary-lookup', requireAuth, requirePremium, asyn
   }
 });
 
-app.post('/api/pro/addons/activate', requireAuth, requirePremium, async (req: AuthRequest, res) => {
+app.post('/api/pro/addons/activate', requireAuth, async (req: AuthRequest, res) => {
   try {
     const uid = req.user!.uid;
-    const { addonCode, action = 'activate' } = req.body as {
+    const { addonCode, action = 'activate', cycle: reqCycle } = req.body as {
       addonCode?: string;
       action?: 'activate' | 'deactivate';
+      cycle?: BillingCycle;
     };
-    if (!addonCode || !PREMIUM_ADDON_PRICES_LKR[addonCode]) {
+    if (!isValidAddonCode(addonCode)) {
       return res.status(400).json({ error: 'Unknown add-on module.' });
     }
-    const current = Array.isArray(req.dbUser?.activeAddonsJson) ? req.dbUser!.activeAddonsJson : [];
+
+    const dbUser = req.dbUser!;
+    const subStatus = getSubscriptionStatus(dbUser);
+    const activeCycle: BillingCycle = isValidBillingCycle(reqCycle)
+      ? reqCycle
+      : subStatus.cycle;
+
+    const currentAddons = Array.isArray(dbUser.activeAddonsJson)
+      ? dbUser.activeAddonsJson.filter(isValidAddonCode)
+      : [];
+    const currentDesks = Array.isArray(dbUser.activePrimaryDesksJson)
+      ? dbUser.activePrimaryDesksJson.filter(isValidPrimaryDesk)
+      : [];
+
     const nextAddons =
       action === 'deactivate'
-        ? current.filter((c) => c !== addonCode)
-        : Array.from(new Set([...current, addonCode]));
+        ? currentAddons.filter((c) => c !== addonCode)
+        : Array.from(new Set([...currentAddons, addonCode]));
 
-    if (action !== 'deactivate' && !current.includes(addonCode)) {
-      const price = PREMIUM_ADDON_PRICES_LKR[addonCode];
+    const updates: Partial<typeof users.$inferInsert> = {
+      activeAddonsJson: nextAddons,
+    };
+
+    if (action !== 'deactivate' && (!currentAddons.includes(addonCode) || subStatus.isExpired || !dbUser.subscriptionExpiresAt)) {
+      const price = ADDON_PRICES_LKR[addonCode][activeCycle];
       const gatewayRef = `ADDON-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
       await db.insert(paymentTransactions).values({
         userUid: uid,
@@ -2809,15 +3401,41 @@ app.post('/api/pro/addons/activate', requireAuth, requirePremium, async (req: Au
         paymentMethod: 'card',
         status: 'paid',
       });
+
+      const startedAt = new Date();
+      const expiresAt =
+        !dbUser.subscriptionExpiresAt || subStatus.isExpired
+          ? new Date(startedAt.getTime() + BILLING_CYCLES[activeCycle].days * 86_400_000)
+          : new Date(dbUser.subscriptionExpiresAt);
+
+      updates.subscriptionTier = 'premium';
+      updates.premiumPlan = activeCycle;
+      if (!dbUser.subscriptionStartedAt || subStatus.isExpired) {
+        updates.subscriptionStartedAt = startedAt;
+      }
+      updates.subscriptionExpiresAt = expiresAt;
+      updates.expiryNoticeAckAt = null;
+
+      await db.insert(notifications).values({
+        userUid: uid,
+        title: `Standalone Add-on Activated (${BILLING_CYCLES[activeCycle].labelEn})`,
+        body: `Add-on "${addonCode.replace(/_/g, ' ')}" unlocked for LKR ${price.toLocaleString()} (Ref: ${gatewayRef}). Valid until ${expiresAt.toISOString().slice(0, 10)}.`,
+        kind: 'premium_activation',
+      });
+    } else if (action === 'deactivate' && currentDesks.length === 0 && nextAddons.length === 0) {
+      updates.subscriptionTier = 'public';
     }
 
     const [updated] = await db
       .update(users)
-      .set({ activeAddonsJson: nextAddons })
+      .set(updates)
       .where(eq(users.uid, uid))
       .returning();
 
-    res.json({ user: updated ? toSafeUserDto(updated) : null, activeAddonsJson: nextAddons });
+    res.json({
+      user: updated ? toSafeUserDto(updated) : null,
+      activeAddonsJson: nextAddons,
+    });
   } catch (error) {
     console.error('POST /api/pro/addons/activate error:', error);
     res.status(500).json({ error: 'Failed to update add-on status.' });

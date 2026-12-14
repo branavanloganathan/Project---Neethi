@@ -13,6 +13,7 @@ import {
 import { useApp } from '../contexts/AppContext';
 import { useLiveDateTime } from '../lib/datetime';
 import { UI_TEXT, type Lang } from '../lib/i18n';
+import { SRI_LANKA_DISTRICTS } from '../lib/pricing-and-districts';
 
 interface WelcomeAndAuthGateProps {
   onEnteredHome: () => void;
@@ -45,6 +46,7 @@ export const WelcomeAndAuthGate: React.FC<WelcomeAndAuthGateProps> = ({ onEntere
   const [email, setEmail] = useState('');
   const [contactPhone, setContactPhone] = useState('');
   const [contactAddress, setContactAddress] = useState('');
+  const [permanentDistrict, setPermanentDistrict] = useState('Colombo');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -59,6 +61,7 @@ export const WelcomeAndAuthGate: React.FC<WelcomeAndAuthGateProps> = ({ onEntere
       if (profile.lastName && !lastName) setLastName(profile.lastName);
       if (profile.contactPhone && !contactPhone) setContactPhone(profile.contactPhone);
       if (profile.contactAddress && !contactAddress) setContactAddress(profile.contactAddress);
+      if (profile.permanentDistrict) setPermanentDistrict(profile.permanentDistrict);
       if (profile.pdpaConsentAt) setConsentChecked(true);
     } else if (user?.displayName && !firstName) {
       const parts = user.displayName.trim().split(/\s+/);
@@ -123,6 +126,7 @@ export const WelcomeAndAuthGate: React.FC<WelcomeAndAuthGateProps> = ({ onEntere
         email: email.trim().toLowerCase(),
         contactPhone: contactPhone.trim(),
         contactAddress: contactAddress.trim(),
+        permanentDistrict,
         password,
         confirmPassword,
         preferredLang: lang,
@@ -183,6 +187,7 @@ export const WelcomeAndAuthGate: React.FC<WelcomeAndAuthGateProps> = ({ onEntere
           displayName: `${firstName.trim()} ${lastName.trim()}`.trim(),
           contactPhone: contactPhone.trim(),
           contactAddress: contactAddress.trim(),
+          permanentDistrict,
           preferredLang: lang,
           consentGranted: true,
           consentType: 'pdpa_public_and_uploads',
@@ -311,6 +316,21 @@ export const WelcomeAndAuthGate: React.FC<WelcomeAndAuthGateProps> = ({ onEntere
                   className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm"
                 />
               </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-semibold mb-1">{t.districtLabel} *</label>
+                <select
+                  required
+                  value={permanentDistrict}
+                  onChange={(e) => setPermanentDistrict(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm"
+                >
+                  {SRI_LANKA_DISTRICTS.map((d) => (
+                    <option key={d.nameEn} value={d.nameEn}>
+                      {lang === 'si' ? `${d.nameSi} (${d.nameEn})` : lang === 'ta' ? `${d.nameTa} (${d.nameEn})` : `${d.nameEn} - ${d.province} Province`}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             <label className="flex items-start gap-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-3.5 cursor-pointer">
@@ -433,19 +453,39 @@ export const WelcomeAndAuthGate: React.FC<WelcomeAndAuthGateProps> = ({ onEntere
                   </div>
                 </div>
 
-                <div>
-                  <label htmlFor="neethi-address" className="block text-xs font-semibold mb-1">
-                    {t.addressLabel} *
-                  </label>
-                  <input
-                    id="neethi-address"
-                    type="text"
-                    required
-                    value={contactAddress}
-                    onChange={(e) => setContactAddress(e.target.value)}
-                    placeholder="No. 45, Galle Road, Colombo 03"
-                    className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm outline-none focus:border-zinc-950 dark:focus:border-white"
-                  />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="neethi-address" className="block text-xs font-semibold mb-1">
+                      {t.addressLabel} *
+                    </label>
+                    <input
+                      id="neethi-address"
+                      type="text"
+                      required
+                      value={contactAddress}
+                      onChange={(e) => setContactAddress(e.target.value)}
+                      placeholder="No. 45, Galle Road, Colombo 03"
+                      className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm outline-none focus:border-zinc-950 dark:focus:border-white"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="neethi-district" className="block text-xs font-semibold mb-1">
+                      {t.districtLabel} *
+                    </label>
+                    <select
+                      id="neethi-district"
+                      required
+                      value={permanentDistrict}
+                      onChange={(e) => setPermanentDistrict(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm outline-none focus:border-zinc-950 dark:focus:border-white"
+                    >
+                      {SRI_LANKA_DISTRICTS.map((d) => (
+                        <option key={d.nameEn} value={d.nameEn}>
+                          {lang === 'si' ? `${d.nameSi} (${d.nameEn})` : lang === 'ta' ? `${d.nameTa} (${d.nameEn})` : `${d.nameEn} - ${d.province}`}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

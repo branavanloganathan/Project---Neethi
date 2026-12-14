@@ -72,6 +72,9 @@ export const users = pgTable('users', {
   lastName: text('last_name').default(''),
   contactPhone: text('contact_phone').default(''),
   contactAddress: text('contact_address').default(''),
+  permanentDistrict: text('permanent_district').default(''),
+  permanentLat: doublePrecision('permanent_lat'),
+  permanentLng: doublePrecision('permanent_lng'),
   passwordHash: text('password_hash').default(''),
   authProvider: text('auth_provider').notNull().default('google'), // 'neethi' | 'google'
   loginCount: integer('login_count').notNull().default(1),
@@ -79,7 +82,11 @@ export const users = pgTable('users', {
   role: text('role').notNull().default('citizen'), // 'citizen' | 'lawyer'
   subscriptionTier: text('subscription_tier').notNull().default('public'), // 'public' | 'premium'
   premiumPlan: text('premium_plan').default(''), // 'monthly' | 'half_year' | 'annual' | ''
+  activePrimaryDesksJson: jsonb('active_primary_desks_json').$type<string[]>().notNull().default([]),
   activeAddonsJson: jsonb('active_addons_json').$type<string[]>().notNull().default([]),
+  subscriptionStartedAt: timestamp('subscription_started_at'),
+  subscriptionExpiresAt: timestamp('subscription_expires_at'),
+  expiryNoticeAckAt: timestamp('expiry_notice_ack_at'),
   preferredLang: text('preferred_lang').notNull().default('en'), // 'en' | 'si' | 'ta'
   dailyTokensUsed: integer('daily_tokens_used').notNull().default(0),
   lastTokenReset: text('last_token_reset').notNull().default(''),
@@ -236,7 +243,24 @@ export const rightsMaps = pgTable('rights_maps', {
       requiredAnnexuresSi: [],
       requiredAnnexuresTa: [],
     }),
+  allowedOfflineModesJson: jsonb('allowed_offline_modes_json')
+    .$type<Array<'physical_counter' | 'registered_post' | 'route_to_court'>>()
+    .notNull()
+    .default(['physical_counter', 'registered_post', 'route_to_court']),
   dateChecked: text('date_checked').notNull(),
+});
+
+export const userFrequentQuestions = pgTable('user_frequent_questions', {
+  id: serial('id').primaryKey(),
+  areaSlug: text('area_slug').notNull(),
+  district: text('district').notNull(),
+  lat: doublePrecision('lat').notNull(),
+  lng: doublePrecision('lng').notNull(),
+  questionEn: text('question_en').notNull(),
+  questionSi: text('question_si').notNull(),
+  questionTa: text('question_ta').notNull(),
+  askCount: integer('ask_count').notNull().default(1),
+  lastAskedAt: timestamp('last_asked_at').defaultNow(),
 });
 
 export const verifiedLegalDirectory = pgTable('verified_legal_directory', {

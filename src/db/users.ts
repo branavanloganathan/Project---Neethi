@@ -168,6 +168,9 @@ export async function registerNeethiUser(params: {
   email: string;
   contactPhone: string;
   contactAddress: string;
+  permanentDistrict?: string;
+  permanentLat?: number | null;
+  permanentLng?: number | null;
   password: string;
   preferredLang: 'en' | 'si' | 'ta';
 }): Promise<DbUser> {
@@ -194,6 +197,9 @@ export async function registerNeethiUser(params: {
       lastName,
       contactPhone: params.contactPhone.trim().slice(0, 40),
       contactAddress: params.contactAddress.trim().slice(0, 240),
+      permanentDistrict: (params.permanentDistrict || 'Colombo').trim().slice(0, 80),
+      permanentLat: typeof params.permanentLat === 'number' ? params.permanentLat : 6.9271,
+      permanentLng: typeof params.permanentLng === 'number' ? params.permanentLng : 79.8612,
       passwordHash: hashPassword(params.password),
       authProvider: 'neethi',
       loginCount: 1,

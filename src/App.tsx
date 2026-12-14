@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import React, { useEffect, useState } from 'react';
-import { Bell, Briefcase, Clock, Menu, Moon, Scale, Sun, X } from 'lucide-react';
+import { AlertTriangle, Bell, Briefcase, Clock, Menu, Moon, Scale, Sun, X } from 'lucide-react';
 import { AppProvider, useApp } from './contexts/AppContext';
 import { PublicWorkspace, type MatterRecord } from './components/PublicWorkspace';
 import { PremiumShowcaseWorkspace } from './components/PremiumShowcaseWorkspace';
@@ -14,6 +14,7 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { useLiveDateTime } from './lib/datetime';
 import { UI_TEXT, type Lang } from './lib/i18n';
+import { BILLING_CYCLES, getSubscriptionStatus } from './lib/pricing-and-districts';
 
 type TopRoute = 'public' | 'pro';
 
@@ -28,9 +29,12 @@ const NeethiShell: React.FC = () => {
     authError,
     clearAuthError,
     unreadNotificationsCount,
+    apiFetch,
+    refreshProfile,
   } = useApp();
   const t = UI_TEXT[lang];
   const liveClock = useLiveDateTime(lang);
+  const subStatus = getSubscriptionStatus(profile || {});
 
   // Welcome Screen shows on EVERY app opening: 7s on first-ever open, 5s default thereafter
   const [showWelcomeSplash, setShowWelcomeSplash] = useState(true);
@@ -41,7 +45,21 @@ const NeethiShell: React.FC = () => {
   const [menuTab, setMenuTab] = useState<MenuTab>('general');
   const [bellOpen, setBellOpen] = useState(false);
   const [resumeMatter, setResumeMatter] = useState<MatterRecord | null>(null);
+  const [deletedMatterId, setDeletedMatterId] = useState<number | null>(null);
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+  const [ackBusy, setAckBusy] = useState(false);
+
+  const handleAckExpiryBanner = async () => {
+    setAckBusy(true);
+    try {
+      await apiFetch('/api/me/ack-expiry-notice', { method: 'POST' });
+      await refreshProfile();
+    } catch {
+      // ignore transient dismiss failure
+    } finally {
+      setAckBusy(false);
+    }
+  };
 
   useEffect(() => {
     let durationMs = 5000;
@@ -275,6 +293,57 @@ const NeethiShell: React.FC = () => {
         </div>
       </div>
 
+      {subStatus.showRenewalBanner && (
+        <div className="mx-auto mt-3 max-w-[1440px] px-4 md:px-6 no-print">
+          <div
+            className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs ${
+              subStatus.isExpired
+                ? 'border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200'
+                : 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200'
+            }`}
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="font-bold">
+                  {subStatus.isExpired
+                    ? 'Subscription Expired - Paid Desks & Add-ons Paused'
+                    : `Renewal Notice - ${subStatus.daysRemaining} Day(s) Remaining (${BILLING_CYCLES[subStatus.cycle].labelEn})`}
+                </div>
+                <div className="font-mono tabular-nums text-[11px] opacity-90">
+                  Expiry Date: {subStatus.expiresAtIso?.slice(0, 10) || ''} | Active: {subStatus.activeDesks.length} Desk(s), {subStatus.activeAddons.length} Add-on(s)
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setProSectionRequest('fee-builder');
+                  setRoute('pro');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="rounded-md bg-zinc-950 dark:bg-white px-3 py-1.5 text-[11px] font-semibold text-white dark:text-zinc-950 hover:opacity-90"
+              >
+                Renew Now
+              </button>
+              {!subStatus.isExpired && (
+                <button
+                  type="button"
+                  disabled={ackBusy}
+                  onClick={handleAckExpiryBanner}
+                  aria-label="Dismiss 7-day renewal reminder"
+                  className="rounded-md border border-amber-400 dark:border-amber-700 px-2.5 py-1.5 text-[11px] font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {authError && (
         <div className="mx-auto mt-3 max-w-[1440px] px-4 md:px-6 no-print">
           <div className="flex items-center justify-between gap-3 rounded-lg border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-4 py-2.5 text-xs text-red-700 dark:text-red-300">
@@ -299,6 +368,8 @@ const NeethiShell: React.FC = () => {
           activeSubTab="areas"
           resumeMatter={resumeMatter}
           onClearResumeMatter={() => setResumeMatter(null)}
+          deletedMatterId={deletedMatterId}
+          onClearDeletedMatter={() => setDeletedMatterId(null)}
         />
       )}
 
@@ -314,6 +385,7 @@ const NeethiShell: React.FC = () => {
           setRoute('public');
           setResumeMatter(m);
         }}
+        onMatterDeleted={(id) => setDeletedMatterId(id)}
         onNavigateProSection={(sectionKey) => {
           setProSectionRequest(sectionKey);
           setRoute('pro');

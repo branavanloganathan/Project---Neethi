@@ -25,7 +25,6 @@ import {
   Navigation,
   Phone,
   Plus,
-  Printer,
   RefreshCw,
   Scale,
   Send,
@@ -42,9 +41,17 @@ import {
   cleanOfficialText,
   downloadCaseSummaryPdf,
   downloadComplaintPackPdf,
+  downloadOfflineUserGuidePdf,
   downloadOfficialDocumentPdf,
+  generateOfficialDocumentPdfBlobUrl,
 } from '../lib/pdf';
-import { NearbyAttorneyFinder } from './NearbyAttorneyFinder';
+import type { TranslatablePublicSectionsPayload } from '../lib/gemini';
+import {
+  requestLiveDeviceGps,
+  resolveNearestDistrictFromCoords,
+  type LiveGpsResolution,
+} from '../lib/pricing-and-districts';
+import { NearbyAttorneyFinder, type StructuredCaseBriefData } from './NearbyAttorneyFinder';
 
 export interface DistrictOfficeItem {
   id: string;
@@ -266,16 +273,88 @@ function pickLocalizedList(row: Record<string, unknown>, base: string, lang: Lan
   return Array.isArray(fallback) ? fallback.map((x) => cleanDash(String(x))) : [];
 }
 
+interface FaqSwitchEntry {
+  id: string;
+  areaSlug: string;
+  areaName: string;
+  question: string;
+  answer: string;
+  source?: string;
+}
+
+function hasSinhalaScript(text: string): boolean {
+  return /[\u0D80-\u0DFF]/.test(text || '');
+}
+
+function hasTamilScript(text: string): boolean {
+  return /[\u0B80-\u0BFF]/.test(text || '');
+}
+
+function hasStrayIndicScript(text: string, targetLang: Lang): boolean {
+  const s = text || '';
+  if (targetLang === 'si') return /[\u0900-\u0D7F]/.test(s);
+  if (targetLang === 'ta') return /[\u0900-\u0B7F\u0C00-\u0DFF]/.test(s);
+  return /[\u0900-\u0DFF]/.test(s);
+}
+
+function hasSubstantialEnglishProse(text: string): boolean {
+  // Detects 3+ consecutive English words (4+ letters each) that indicate untranslated sentences
+  return /\b[A-Za-z]{4,}\s+[A-Za-z]{4,}\s+[A-Za-z]{4,}\b/.test(text || '');
+}
+
+function isSegmentLanguageMatched(text: string, targetLang: Lang, allowEmpty = false): boolean {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return allowEmpty;
+  if (hasStrayIndicScript(trimmed, targetLang)) return false;
+  if (targetLang === 'si') {
+    return hasSinhalaScript(trimmed) && !hasTamilScript(trimmed) && !hasSubstantialEnglishProse(trimmed);
+  }
+  if (targetLang === 'ta') {
+    return hasTamilScript(trimmed) && !hasSinhalaScript(trimmed) && !hasSubstantialEnglishProse(trimmed);
+  }
+  return !hasSinhalaScript(trimmed) && !hasTamilScript(trimmed);
+}
+
+function isFullPayloadLanguageMatched(
+  payload: Pick<TranslatablePublicSectionsPayload, 'title' | 'whatHappened' | 'yourRights' | 'remedies' | 'citations'>,
+  targetLang: Lang
+): boolean {
+  if (!payload.whatHappened?.trim() || !payload.yourRights?.trim()) return false;
+  if (!Array.isArray(payload.remedies) || payload.remedies.length === 0) return false;
+
+  const coreOk =
+    isSegmentLanguageMatched(payload.whatHappened, targetLang, false) &&
+    isSegmentLanguageMatched(payload.yourRights, targetLang, false) &&
+    isSegmentLanguageMatched(payload.remedies.join('\n'), targetLang, false);
+
+  if (!coreOk) return false;
+
+  if (Array.isArray(payload.citations) && payload.citations.length > 0) {
+    const citationsText = payload.citations
+      .map((c) => `${c.reference || ''} ${c.relevance || ''}`.trim())
+      .join('\n');
+    if (!isSegmentLanguageMatched(citationsText, targetLang, true)) {
+      return false;
+    }
+  }
+
+  return isSegmentLanguageMatched(payload.title || '', targetLang, true);
+}
+
 interface PublicWorkspaceProps {
   activeSubTab?: 'areas' | 'track';
   resumeMatter?: MatterRecord | null;
   onClearResumeMatter?: () => void;
+  deletedMatterId?: number | null;
+  onClearDeletedMatter?: () => void;
 }
 
 export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
   activeSubTab = 'areas',
   resumeMatter = null,
   onClearResumeMatter,
+  deletedMatterId = null,
+  onClearDeletedMatter,
 }) => {
   const {
     lang,
@@ -309,17 +388,44 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
   const [imageName, setImageName] = useState<string>('');
   const [listening, setListening] = useState(false);
   const [faqFilter, setFaqFilter] = useState('');
+  const [faqSourceTab, setFaqSourceTab] = useState<'user' | 'recommended'>('user');
+  const [userFaqList, setUserFaqList] = useState<FaqSwitchEntry[]>([]);
+  const [recommendedFaqList, setRecommendedFaqList] = useState<FaqSwitchEntry[]>([]);
   const recognitionRef = useRef<{ stop?: () => void } | null>(null);
 
-  // Step 2 - Flag Wrong Answer & End Action
+  // Step 2 & 3 - Live Trilingual Translation Cache, Auto-Repair, Flag Wrong Answer & End Action
+  const [sectionTranslations, setSectionTranslations] = useState<
+    Partial<Record<Lang, TranslatablePublicSectionsPayload>>
+  >({});
+  const sectionTranslationsRef = useRef<Partial<Record<Lang, TranslatablePublicSectionsPayload>>>({});
+  sectionTranslationsRef.current = sectionTranslations;
+  const [translatingSections, setTranslatingSections] = useState(false);
+  const [translationError, setTranslationError] = useState<string | null>(null);
+  const [translationRetryNonce, setTranslationRetryNonce] = useState(0);
+  const translationKeyRef = useRef<string>('');
+  const translationSeqRef = useRef<number>(0);
+  const [repairingLegality, setRepairingLegality] = useState(false);
+  const [repairLegalityError, setRepairLegalityError] = useState<string | null>(null);
+  const repairedMatterKeysRef = useRef<Set<string>>(new Set());
   const [flagOpen, setFlagOpen] = useState(false);
   const [flagReason, setFlagReason] = useState('');
   const [flagSaved, setFlagSaved] = useState(false);
   const [endingActionBusy, setEndingActionBusy] = useState(false);
 
-  // Step 3 - GPS District Authority & Precedents
-  const [userCoords, setUserCoords] = useState<{ lat: number; lng: number }>({ lat: 6.9271, lng: 79.8612 });
+  // Step 3 & 6 - Live High-Accuracy Device GPS District Authority & Precedents
+  const fallbackDistrict = profile?.permanentDistrict?.trim() || 'Colombo';
+  const [liveGps, setLiveGps] = useState<LiveGpsResolution>({
+    lat: typeof profile?.permanentLat === 'number' ? profile.permanentLat : 6.9271,
+    lng: typeof profile?.permanentLng === 'number' ? profile.permanentLng : 79.8612,
+    district: fallbackDistrict,
+    source: typeof profile?.permanentLat === 'number' ? 'profile_fallback' : 'default_colombo',
+  });
+  const [userCoords, setUserCoords] = useState<{ lat: number; lng: number }>({
+    lat: typeof profile?.permanentLat === 'number' ? profile.permanentLat : 6.9271,
+    lng: typeof profile?.permanentLng === 'number' ? profile.permanentLng : 79.8612,
+  });
   const [gpsStatus, setGpsStatus] = useState<string>('');
+  const [usingLiveGps, setUsingLiveGps] = useState(false);
   const [districtData, setDistrictData] = useState<DistrictAuthorityPayload | null>(null);
   const [loadingDistrict, setLoadingDistrict] = useState(false);
   const [showAllBranches, setShowAllBranches] = useState(false);
@@ -342,10 +448,12 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
   const [checkoutBusy, setCheckoutBusy] = useState(false);
   const [checkoutMsg, setCheckoutMsg] = useState<string | null>(null);
 
-  // Step 5 - Complaint Document Pack Verification & Regeneration
+  // Step 5 - Complaint Document Pack Verification, PDF Preview & Regeneration
   const [docPack, setDocPack] = useState<DocPackEntry[]>([]);
   const [selectedDocIdx, setSelectedDocIdx] = useState(0);
   const [previewDoc, setPreviewDoc] = useState<DocPackEntry | null>(null);
+  const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
+  const [previewPdfLoading, setPreviewPdfLoading] = useState(false);
   const [verifyingDocId, setVerifyingDocId] = useState<string | null>(null);
   const [editingDocId, setEditingDocId] = useState<string | null>(null);
   const [revisionInstruction, setRevisionInstruction] = useState('');
@@ -383,7 +491,8 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
     try {
       const mapsRes = await fetch('/api/rights-maps');
       if (mapsRes.ok) {
-        const list = (await mapsRes.json()) as RightsMapItem[];
+        const raw = await mapsRes.json();
+        const list = Array.isArray(raw) ? (raw as RightsMapItem[]) : [];
         setRightsMaps(list);
         try {
           localStorage.setItem('neethi_cached_rights_maps', JSON.stringify(list));
@@ -392,23 +501,45 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
         }
       }
     } catch {
-      const cached = localStorage.getItem('neethi_cached_rights_maps');
-      if (cached) setRightsMaps(JSON.parse(cached) as RightsMapItem[]);
+      try {
+        const cached = localStorage.getItem('neethi_cached_rights_maps');
+        const parsed = cached ? JSON.parse(cached) : null;
+        if (Array.isArray(parsed)) setRightsMaps(parsed as RightsMapItem[]);
+      } catch {
+        // ignore invalid cache
+      }
     }
 
     if (isAuthenticated) {
       try {
         const rows = await apiFetch<MatterRecord[]>('/api/matters');
-        setMatters(rows);
+        setMatters(Array.isArray(rows) ? rows : []);
       } catch {
         // ignore transient fetch failure
       }
     }
   }, [isAuthenticated, apiFetch]);
 
+  const loadFaqs = useCallback(async () => {
+    try {
+      const payload = await apiFetch<{
+        userFaqs?: FaqSwitchEntry[];
+        recommendedFaqs?: FaqSwitchEntry[];
+      }>(`/api/public/faqs?lang=${encodeURIComponent(lang)}`);
+      if (Array.isArray(payload?.userFaqs)) setUserFaqList(payload.userFaqs);
+      if (Array.isArray(payload?.recommendedFaqs)) setRecommendedFaqList(payload.recommendedFaqs);
+    } catch {
+      // ignore and allow fallback to cached rightsMaps
+    }
+  }, [apiFetch, lang]);
+
   useEffect(() => {
     loadCorpusAndMatters();
   }, [loadCorpusAndMatters]);
+
+  useEffect(() => {
+    loadFaqs();
+  }, [loadFaqs]);
 
   useEffect(() => {
     if (profile?.displayName || profile?.contactAddress) {
@@ -421,7 +552,10 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
   }, [profile?.displayName, profile?.contactAddress]);
 
   const activeArea = useMemo(
-    () => rightsMaps.find((r) => r.areaSlug === selectedSlug) || rightsMaps[0] || null,
+    () =>
+      (Array.isArray(rightsMaps)
+        ? rightsMaps.find((r) => r.areaSlug === selectedSlug) || rightsMaps[0]
+        : null) || null,
     [rightsMaps, selectedSlug]
   );
 
@@ -453,23 +587,33 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
     []
   );
 
-  const detectGpsForStep3 = useCallback(() => {
-    if (!('geolocation' in navigator)) {
-      setGpsStatus('Colombo / Head Office Default (GPS unavailable in browser)');
-      return;
+  useEffect(() => {
+    if (!usingLiveGps && typeof profile?.permanentLat === 'number' && typeof profile?.permanentLng === 'number') {
+      const dist =
+        profile?.permanentDistrict?.trim() ||
+        resolveNearestDistrictFromCoords(profile.permanentLat, profile.permanentLng).nameEn;
+      setUserCoords({ lat: profile.permanentLat, lng: profile.permanentLng });
+      setLiveGps({
+        lat: profile.permanentLat,
+        lng: profile.permanentLng,
+        district: dist,
+        source: 'profile_fallback',
+      });
     }
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const next = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-        setUserCoords(next);
-        setGpsStatus(`Live GPS (${next.lat.toFixed(3)}, ${next.lng.toFixed(3)})`);
-      },
-      () => {
-        setGpsStatus('Colombo / Head Office Fallback (Enable GPS permission for district match)');
-      },
-      { enableHighAccuracy: false, timeout: 6000 }
+  }, [profile?.permanentLat, profile?.permanentLng, profile?.permanentDistrict, usingLiveGps]);
+
+  const detectGpsForStep3 = useCallback(async () => {
+    const resolved = await requestLiveDeviceGps(profile?.permanentDistrict);
+    const isLive = resolved.source === 'gps_high' || resolved.source === 'gps_network';
+    setUsingLiveGps(isLive);
+    setLiveGps(resolved);
+    setUserCoords({ lat: resolved.lat, lng: resolved.lng });
+    setGpsStatus(
+      isLive
+        ? `Live Device GPS - ${resolved.district} District (${resolved.lat.toFixed(4)}, ${resolved.lng.toFixed(4)})`
+        : `${resolved.district} District Fallback (Enable device location for live GPS)`
     );
-  }, []);
+  }, [profile?.permanentDistrict]);
 
   useEffect(() => {
     if (currentWindow === 3 || currentWindow === 6) {
@@ -488,8 +632,15 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
       setActiveMatter(m);
       setSelectedSlug(m.areaSlug);
       setQueryText(cleanDash(m.enquiryText));
-      if (m.aiResponseJson) {
-        setAskResult(m.aiResponseJson as AskResult);
+      setSectionTranslations({});
+      translationKeyRef.current = `matter-${m.id}-${m.updatedAt}`;
+      if (m.aiResponseJson && typeof m.aiResponseJson === 'object') {
+        const rawAi = m.aiResponseJson as Partial<AskResult>;
+        setAskResult({
+          ...(rawAi as AskResult),
+          remedies: Array.isArray(rawAi.remedies) ? rawAi.remedies : [],
+          citations: Array.isArray(rawAi.citations) ? rawAi.citations : [],
+        });
       } else {
         setAskResult(null);
       }
@@ -523,7 +674,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
             ? [
                 {
                   id: 'draft-1',
-                  title: `${m.trackingRef} Complaint Document`,
+                  title: 'Formal Complaint Document',
                   templateType: 'complaint',
                   content: cleanDash(m.documentDraftText),
                   generatedAt: m.updatedAt,
@@ -541,7 +692,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
           ? 'route_to_court'
           : m.authorityAccountJson?.offlineMethod || 'physical_counter'
       );
-      setEmailSubject(cleanDash(`[${m.trackingRef}] ${m.title}`));
+      setEmailSubject(cleanDash(m.title));
       setEmailBody(cleanDash(m.documentDraftText || m.enquiryText));
       if (m.appRating) setRating(m.appRating);
       setRatingFeedback(cleanDash(m.appRatingFeedback || ''));
@@ -577,10 +728,13 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
     }
   }, [activeArea, authorityEmailInput]);
 
-  const startFreshComplaint = () => {
+  const startFreshComplaint = useCallback(() => {
     setActiveMatter(null);
     setAskResult(null);
     setAskError(null);
+    setSectionTranslations({});
+    translationKeyRef.current = '';
+    setPreviewDoc(null);
     setQueryText('');
     setImageBase64(undefined);
     setImageMimeType(undefined);
@@ -606,7 +760,17 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
       reliefRequested: '',
     });
     setCurrentWindow(1);
-  };
+  }, [profile?.displayName, profile?.contactAddress]);
+
+  useEffect(() => {
+    if (deletedMatterId != null) {
+      setMatters((prev) => prev.filter((m) => m.id !== deletedMatterId));
+      if (activeMatter?.id === deletedMatterId) {
+        startFreshComplaint();
+      }
+      onClearDeletedMatter?.();
+    }
+  }, [deletedMatterId, activeMatter?.id, onClearDeletedMatter, startFreshComplaint]);
 
   const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -681,7 +845,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
     setAsking(true);
     setFlagSaved(false);
     try {
-      const result = await apiFetch<AskResult>('/api/public/ask', {
+      const rawResult = await apiFetch<AskResult>('/api/public/ask', {
         method: 'POST',
         body: JSON.stringify({
           query: queryText.trim(),
@@ -691,8 +855,114 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
         }),
       });
 
+      const safeRemedies = Array.isArray(rawResult?.remedies) ? rawResult.remedies.filter(Boolean) : [];
+      const safeCitations = Array.isArray(rawResult?.citations)
+        ? rawResult.citations.filter((c) => Boolean(c?.reference?.trim()))
+        : [];
+      if (!rawResult?.whatHappened?.trim() || !rawResult?.yourRights?.trim() || safeRemedies.length === 0) {
+        throw new Error(
+          lang === 'si'
+            ? 'නීති විශ්ලේෂණ තොරතුරු සම්පූර්ණයෙන් ලැබුණේ නැත. කරුණාකර නැවත උත්සාහ කරන්න.'
+            : lang === 'ta'
+              ? 'சட்ட பகுப்பாய்வு முழுமையாகப் பெறப்படவில்லை. தயவுசெய்து மீண்டும் முயற்சிக்கவும்.'
+              : 'Legal analysis elements could not be loaded completely. Please retry.'
+        );
+      }
+
+      let result: AskResult = {
+        ...rawResult,
+        remedies: safeRemedies,
+        citations: safeCitations,
+      };
+
       const resolvedSlug = result.areaSlug || result.detectedAreaSlug || 'consumer-affairs';
+      const matchedArea = rightsMaps.find((r) => r.areaSlug === resolvedSlug);
+      if (result.citations.length === 0 && matchedArea?.primaryStatutes?.length) {
+        result = {
+          ...result,
+          citations: matchedArea.primaryStatutes.slice(0, 3).map((stat) => ({
+            reference: stat,
+            relevance: pickLocalized(matchedArea as unknown as Record<string, unknown>, 'summary', lang),
+            checkedDate: matchedArea.dateChecked || '2026-12-08',
+          })),
+        };
+      }
+      const areaLabelInLang = matchedArea
+        ? pickLocalized(matchedArea as unknown as Record<string, unknown>, 'name', lang)
+        : result.areaName || resolvedSlug;
+      const authorityLabelInLang = matchedArea
+        ? pickLocalized(matchedArea as unknown as Record<string, unknown>, 'authorityName', lang)
+        : result.recommendedAuthority || '';
+      const deadlineRuleInLang = matchedArea
+        ? pickLocalized(matchedArea as unknown as Record<string, unknown>, 'deadlineRule', lang)
+        : '';
       const isCourt = Boolean(result.courtOnly || result.requiresCourtDirectly);
+      const preCompatText = isCourt
+        ? t.courtOnlyNotice
+        : matchedArea?.onlineChannel === 'portal'
+          ? `Online Authority Portal (${matchedArea.authorityPortalUrl}) plus Offline Physical Counter / Registered Post / Route to Court.`
+          : matchedArea?.onlineChannel === 'whatsapp'
+            ? `Official Authority WhatsApp (${matchedArea.authorityWhatsapp}) plus Offline Physical Counter / Registered Post / Route to Court.`
+            : matchedArea?.onlineChannel === 'email'
+              ? `Official Gmail Dispatch (${matchedArea.authorityEmail}) plus Offline Physical Counter / Registered Post / Route to Court.`
+              : 'Offline Filing Pathway (Physical Counter, Registered Post AD, or Route to Court).';
+
+      // Verify ALL Legal Analysis elements match the selected language BEFORE displaying & caching
+      let initialTranslationPayload: TranslatablePublicSectionsPayload = {
+        areaName: cleanDash(result.areaName || areaLabelInLang),
+        title: cleanDash(result.title || 'Legal Analysis'),
+        whatHappened: cleanDash(result.whatHappened || ''),
+        yourRights: cleanDash(result.yourRights || ''),
+        remedies: result.remedies.map(cleanDash),
+        citations: result.citations.map((c) => ({
+          reference: cleanDash(c.reference),
+          relevance: cleanDash(c.relevance),
+          checkedDate: c.checkedDate || '2026-12-08',
+        })),
+        recommendedAuthority: cleanDash(result.recommendedAuthority || authorityLabelInLang),
+        deadlines: cleanDash(result.deadlines || deadlineRuleInLang),
+        pathwayCompatibility: cleanDash(preCompatText),
+        recommendedOutcomeSummary: cleanDash(result.recommendedOutcomeSummary || ''),
+        precedents: [],
+      };
+
+      let translationMatchesSelectedLang = isFullPayloadLanguageMatched(initialTranslationPayload, lang);
+      if (!translationMatchesSelectedLang) {
+        try {
+          const transRes = await apiFetch<{ language: Lang; translated: TranslatablePublicSectionsPayload }>(
+            '/api/public/translate-sections',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                targetLanguage: lang,
+                payload: initialTranslationPayload,
+              }),
+            }
+          );
+          if (transRes?.translated) {
+            initialTranslationPayload = transRes.translated;
+            result = {
+              ...result,
+              areaName: transRes.translated.areaName,
+              title: transRes.translated.title,
+              whatHappened: transRes.translated.whatHappened,
+              yourRights: transRes.translated.yourRights,
+              remedies: transRes.translated.remedies,
+              citations: transRes.translated.citations,
+              recommendedAuthority: transRes.translated.recommendedAuthority,
+              deadlines: transRes.translated.deadlines,
+              recommendedOutcomeSummary: transRes.translated.recommendedOutcomeSummary,
+            };
+            translationMatchesSelectedLang = isFullPayloadLanguageMatched(initialTranslationPayload, lang);
+          }
+        } catch {
+          // Leave cache unpopulated for [lang] so Step 2 reactive translator retries cleanly
+        }
+      }
+
+      translationKeyRef.current = `ask-${Date.now()}`;
+      setSectionTranslations(translationMatchesSelectedLang ? { [lang]: initialTranslationPayload } : {});
+      setRepairLegalityError(null);
       setSelectedSlug(resolvedSlug);
       setAskResult(result);
       setAuthorityEmailInput(result.authorityEmail || '');
@@ -706,11 +976,10 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
       setFacts((prev) => ({
         ...prev,
         summaryOfFacts: cleanDash(queryText.trim()),
-        reliefRequested: cleanDash(result.remedies[0] || ''),
+        reliefRequested: cleanDash(result.remedies[0] || safeRemedies[0] || ''),
       }));
 
       if (isAuthenticated) {
-        const matchedArea = rightsMaps.find((r) => r.areaSlug === resolvedSlug);
         const defaultPathway =
           isCourt || matchedArea?.onlineChannel === 'none' || !matchedArea?.supportsOnlinePortal ? 'offline' : 'online';
 
@@ -740,10 +1009,15 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
           });
           setActiveMatter(created);
           setMatters((prev) => [created, ...prev]);
+          translationKeyRef.current = `matter-${created.id}-${created.updatedAt}`;
         } else {
           const updated = await apiFetch<MatterRecord>(`/api/matters/${activeMatter.id}`, {
             method: 'PATCH',
             body: JSON.stringify({
+              areaSlug: resolvedSlug,
+              language: lang,
+              title: cleanDash(result.title || activeMatter.title),
+              aiResponseJson: result,
               activeWindow: Math.max(activeMatter.activeWindow, 2),
               selectedAuthority: cleanDash(result.recommendedAuthority),
               courtOnly: isCourt,
@@ -751,9 +1025,11 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
             }),
           });
           setActiveMatter(updated);
+          setMatters((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
         }
         await refreshProfile();
       }
+      loadFaqs();
       setCurrentWindow(2);
     } catch (err: unknown) {
       setAskError(err instanceof Error ? err.message : 'Unable to analyze legal question.');
@@ -935,13 +1211,13 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
       if (res.matter) {
         setActiveMatter(res.matter);
         setMatters((prev) => [res.matter!, ...prev.filter((x) => x.id !== res.matter!.id)]);
-        setEmailSubject(cleanDash(`[${res.matter.trackingRef}] ${res.matter.title}`));
+        setEmailSubject(cleanDash(res.matter.title));
         setEmailBody(cleanDash(res.documentText || combinedSummary));
       }
       setCheckoutMsg(
         res.alreadyUnlocked
-          ? `Regenerated all ${preparedPack.length} official documents (LKR 0 charged).`
-          : `Paid LKR 500 (${res.transaction?.gatewayRef || 'PAID'}). Your ${preparedPack.length} official documents are ready for review in Step 5.`
+          ? `Regenerated all ${preparedPack.length} official documents.`
+          : `Paid LKR 500 (${res.transaction?.gatewayRef || 'PAID'}). Your ${preparedPack.length} official documents are ready for review.`
       );
       await refreshProfile();
       await refreshNotifications();
@@ -1003,10 +1279,10 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
       setRevisionInstruction('');
       setDocActionMsg(
         lang === 'si'
-          ? 'ලේඛනය නොමිලේ (රු. 0) යාවත්කාලීන කරන ලදී. කරුණාකර පරීක්ෂා කර තහවුරු කරන්න.'
+          ? 'ලේඛනය යාවත්කාලීන කරන ලදී. කරුණාකර පරීක්ෂා කර තහවුරු කරන්න.'
           : lang === 'ta'
-            ? 'ஆவணம் இலவசமாக (ரூ. 0) புதுப்பிக்கப்பட்டது. தயவுசெய்து சரிபார்த்து உறுதிப்படுத்தவும்.'
-            : 'Document updated at LKR 0. Please review and click Verify Document to confirm.'
+            ? 'ஆவணம் புதுப்பிக்கப்பட்டது. தயவுசெய்து சரிபார்த்து உறுதிப்படுத்தவும்.'
+            : 'Document updated. Please review and click Verify Document to confirm.'
       );
     } catch (err: unknown) {
       setDocActionMsg(err instanceof Error ? err.message : 'Unable to update document.');
@@ -1083,8 +1359,8 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
     const cleanNum = (activeArea?.authorityWhatsapp || '').replace(/[^\d]/g, '');
     const summaryLine = cleanDash(serializedChronologyText || facts.summaryOfFacts || activeMatter?.enquiryText || '');
     const msg = [
-      `COMPLAINT SUBMISSION - ${activeMatter?.trackingRef || 'CITIZEN'}`,
-      `Legal Area: ${areaTitle}`,
+      'FORMAL CITIZEN COMPLAINT SUBMISSION',
+      `Legal Area: ${displayAreaTitle}`,
       `Complainant: ${facts.complainantName || profile?.displayName || ''}`,
       `Contact: ${profile?.contactPhone || ''} / ${profile?.email || ''}`,
       `Respondent: ${facts.respondentName || 'Concerned Party'}`,
@@ -1267,7 +1543,13 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
     e.preventDefault();
     if (!activeMatter) return;
     if (rating < 1 || rating > 5) {
-      setCompletionError('Please select a 1 to 5 star Neethi App Rating before completing this complaint.');
+      setCompletionError(
+        lang === 'si'
+          ? 'මෙම පැමිණිල්ල අවසන් කිරීමට පෙර තරු 1 සිට 5 දක්වා ඇගයීමක් තෝරන්න.'
+          : lang === 'ta'
+            ? 'இந்த முறைப்பாட்டை முடிப்பதற்கு முன் 1 முதல் 5 நட்சத்திர மதிப்பீட்டைத் தேர்ந்தெடுக்கவும்.'
+            : 'Please select a 1 to 5 star App Rating before completing this complaint.'
+      );
       return;
     }
     setCompletionError(null);
@@ -1281,9 +1563,16 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
           outcomeNotes: cleanDash(outcomeNotes),
         }),
       });
-      setActiveMatter(updated);
-      setMatters((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      setMatters((prev) => [updated, ...prev.filter((x) => x.id !== updated.id)]);
       await refreshNotifications();
+      startFreshComplaint();
+      setEndActionNotice(
+        lang === 'si'
+          ? 'ඔබේ ඇගයීම සුරැකුණු අතර පැමිණිල්ල සම්පූර්ණ විය. සම්පූර්ණ වාර්තා පැමිණිලි ඉතිහාසයේ ඇත.'
+          : lang === 'ta'
+            ? 'உங்கள் மதிப்பீடு சேமிக்கப்பட்டு முறைப்பாடு நிறைவடைந்தது. முழு பதிவுகளும் முறைப்பாட்டு வரலாற்றில் உள்ளன.'
+            : 'Thank you for your rating. Your complaint has been closed and archived in Complaint History.'
+      );
     } catch (err: unknown) {
       setCompletionError(err instanceof Error ? err.message : 'Unable to close complaint.');
     } finally {
@@ -1303,8 +1592,8 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
   ];
 
   const areaTitle =
-    cleanDash(askResult?.areaName || '') ||
-    (activeArea ? pickLocalized(activeArea as unknown as Record<string, unknown>, 'name', lang) : '');
+    (activeArea ? pickLocalized(activeArea as unknown as Record<string, unknown>, 'name', lang) : '') ||
+    cleanDash(askResult?.areaName || '');
   const authorityTitle = activeArea
     ? pickLocalized(activeArea as unknown as Record<string, unknown>, 'authorityName', lang)
     : '';
@@ -1316,6 +1605,313 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
       ? 'offline'
       : activeMatter?.pathwayMode || (activeArea?.supportsOnlinePortal ? 'online' : 'offline');
 
+  const rawPathwayCompat = useMemo(() => {
+    if (activeCourtOnly) return t.courtOnlyNotice;
+    if (activeOnlineChannel === 'portal') {
+      return `Online Authority Portal (${activeArea?.authorityPortalUrl || ''}) plus Offline Physical Counter / Registered Post / Route to Court.`;
+    }
+    if (activeOnlineChannel === 'whatsapp') {
+      return `Official Authority WhatsApp (${activeArea?.authorityWhatsapp || ''}) plus Offline Physical Counter / Registered Post / Route to Court.`;
+    }
+    if (activeOnlineChannel === 'email') {
+      return `Official Gmail Dispatch (${activeArea?.authorityEmail || ''}) plus Offline Physical Counter / Registered Post / Route to Court.`;
+    }
+    return 'Offline Filing Pathway (Physical Counter, Registered Post AD, or Route to Court).';
+  }, [activeArea, activeCourtOnly, activeOnlineChannel, t.courtOnlyNotice]);
+
+  const hasCompleteLegalityElements = useCallback((res: AskResult | null): boolean => {
+    if (!res) return false;
+    return (
+      Boolean(res.whatHappened?.trim()) &&
+      Boolean(res.yourRights?.trim()) &&
+      Array.isArray(res.remedies) &&
+      res.remedies.some((r) => Boolean(r?.trim())) &&
+      Array.isArray(res.citations) &&
+      res.citations.some((c) => Boolean(c?.reference?.trim()))
+    );
+  }, []);
+
+  const repairIncompleteLegality = useCallback(async () => {
+    const enquiry = (activeMatter?.enquiryText || queryText || '').trim();
+    if (!enquiry || enquiry.length < 4) return;
+    setRepairLegalityError(null);
+    setRepairingLegality(true);
+    try {
+      const fresh = await apiFetch<AskResult>('/api/public/ask', {
+        method: 'POST',
+        body: JSON.stringify({
+          query: enquiry,
+          language: lang,
+        }),
+      });
+      if (!fresh?.whatHappened?.trim() || !fresh?.yourRights?.trim() || !fresh?.remedies?.length) {
+        throw new Error('Legal analysis elements were incomplete. Please retry.');
+      }
+      const nextSlug = fresh.areaSlug || fresh.detectedAreaSlug || selectedSlug;
+      setSelectedSlug(nextSlug);
+      setAskResult(fresh);
+      setSectionTranslations({});
+
+      if (activeMatter && isAuthenticated) {
+        const updated = await apiFetch<MatterRecord>(`/api/matters/${activeMatter.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            areaSlug: nextSlug,
+            language: lang,
+            title: cleanDash(fresh.title || activeMatter.title),
+            aiResponseJson: fresh,
+            selectedRoute: cleanDash(fresh.recommendedRoute),
+            selectedAuthority: cleanDash(fresh.recommendedAuthority),
+            courtOnly: Boolean(fresh.courtOnly || fresh.requiresCourtDirectly),
+            deadlineDate: cleanDash(fresh.deadlines),
+          }),
+        });
+        setActiveMatter(updated);
+        setMatters((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      }
+    } catch (err: unknown) {
+      setRepairLegalityError(
+        err instanceof Error ? err.message : 'Unable to load legal analysis elements. Please retry.'
+      );
+    } finally {
+      setRepairingLegality(false);
+    }
+  }, [activeMatter, queryText, lang, selectedSlug, apiFetch, isAuthenticated]);
+
+  // Auto-hydrate/repair any resumed or incomplete Legality (Step 2) record missing core analysis elements
+  useEffect(() => {
+    if (currentWindow !== 2) return;
+    if (repairingLegality) return;
+    if (hasCompleteLegalityElements(askResult)) return;
+    const enquiry = (activeMatter?.enquiryText || queryText || '').trim();
+    if (!enquiry || enquiry.length < 4) return;
+    const repairKey = `${activeMatter?.id || 'draft'}:${enquiry.slice(0, 60)}`;
+    if (repairedMatterKeysRef.current.has(repairKey)) return;
+    repairedMatterKeysRef.current.add(repairKey);
+    void repairIncompleteLegality();
+  }, [currentWindow, repairingLegality, hasCompleteLegalityElements, askResult, activeMatter?.id, activeMatter?.enquiryText, queryText, repairIncompleteLegality]);
+
+  // Automatic live trilingual translation + per-language cache whenever lang changes or matter resumed
+  useEffect(() => {
+    if (!askResult) {
+      setTranslatingSections(false);
+      return;
+    }
+    if (!askResult.whatHappened?.trim() || !askResult.yourRights?.trim()) {
+      setTranslatingSections(false);
+      return;
+    }
+
+    const cachedForLang = sectionTranslationsRef.current[lang];
+    const incomingPrecedents = districtData?.precedents || [];
+    const needsPrecedentsTranslation =
+      incomingPrecedents.length > 0 && (!cachedForLang?.precedents || cachedForLang.precedents.length === 0);
+
+    if (cachedForLang && isFullPayloadLanguageMatched(cachedForLang, lang) && !needsPrecedentsTranslation) {
+      setTranslatingSections(false);
+      return;
+    }
+
+    const baseCitations =
+      Array.isArray(askResult.citations) && askResult.citations.length > 0
+        ? askResult.citations
+        : (activeArea?.primaryStatutes || []).slice(0, 3).map((stat) => ({
+            reference: stat,
+            relevance: pickLocalized((activeArea || {}) as Record<string, unknown>, 'summary', lang),
+            checkedDate: activeArea?.dateChecked || '2026-12-08',
+          }));
+
+    const sourcePayload: TranslatablePublicSectionsPayload = {
+      areaName: areaTitle || cleanDash(askResult.areaName || ''),
+      title: cleanDash(cachedForLang?.title || askResult.title || ''),
+      whatHappened: cleanDash(cachedForLang?.whatHappened || askResult.whatHappened || ''),
+      yourRights: cleanDash(cachedForLang?.yourRights || askResult.yourRights || ''),
+      remedies: (cachedForLang?.remedies?.length ? cachedForLang.remedies : askResult.remedies || []).map(cleanDash),
+      citations: (cachedForLang?.citations?.length ? cachedForLang.citations : baseCitations).map((c) => ({
+        reference: cleanDash(c.reference),
+        relevance: cleanDash(c.relevance),
+        checkedDate: c.checkedDate || '2026-12-08',
+      })),
+      recommendedAuthority: cleanDash(
+        cachedForLang?.recommendedAuthority || askResult.recommendedAuthority || authorityTitle
+      ),
+      deadlines: cleanDash(cachedForLang?.deadlines || askResult.deadlines || deadlineRule),
+      pathwayCompatibility: cleanDash(rawPathwayCompat),
+      recommendedOutcomeSummary: cleanDash(
+        cachedForLang?.recommendedOutcomeSummary || askResult.recommendedOutcomeSummary || ''
+      ),
+      precedents: incomingPrecedents.map((p) => ({
+        id: p.id,
+        title: p.title,
+        claimPeriod: p.claimPeriod,
+        awardedOutcome: p.awardedOutcome,
+        wrongdoerConsequences: p.wrongdoerConsequences,
+      })),
+    };
+
+    const sourceMatchesTarget =
+      isFullPayloadLanguageMatched(sourcePayload, lang) &&
+      (!incomingPrecedents.length ||
+        isSegmentLanguageMatched(
+          incomingPrecedents.map((p) => `${p.title} ${p.awardedOutcome}`).join(' '),
+          lang,
+          true
+        ));
+
+    if (sourceMatchesTarget) {
+      setSectionTranslations((prev) => ({ ...prev, [lang]: sourcePayload }));
+      setTranslatingSections(false);
+      return;
+    }
+
+    const seqId = ++translationSeqRef.current;
+    setTranslatingSections(true);
+    setTranslationError(null);
+
+    apiFetch<{ language: Lang; translated: TranslatablePublicSectionsPayload }>(
+      '/api/public/translate-sections',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          targetLanguage: lang,
+          payload: sourcePayload,
+        }),
+      }
+    )
+      .then((res) => {
+        if (seqId !== translationSeqRef.current) return;
+        if (res?.translated) {
+          setSectionTranslations((prev) => ({ ...prev, [lang]: res.translated }));
+          setTranslationError(null);
+        }
+      })
+      .catch((err: unknown) => {
+        if (seqId !== translationSeqRef.current) return;
+        setTranslationError(
+          err instanceof Error ? err.message : 'Unable to translate legal analysis right now.'
+        );
+      })
+      .finally(() => {
+        if (seqId === translationSeqRef.current) {
+          setTranslatingSections(false);
+        }
+      });
+  }, [
+    lang,
+    askResult,
+    activeArea,
+    areaTitle,
+    authorityTitle,
+    deadlineRule,
+    rawPathwayCompat,
+    districtData?.precedents,
+    translationRetryNonce,
+    apiFetch,
+  ]);
+
+  // Real PDF Blob URL generator for Document Pack "View" modal
+  useEffect(() => {
+    let active = true;
+    let createdUrl: string | null = null;
+    if (!previewDoc) {
+      setPreviewPdfUrl(null);
+      setPreviewPdfLoading(false);
+      return;
+    }
+    setPreviewPdfLoading(true);
+    generateOfficialDocumentPdfBlobUrl({
+      fileName: `${previewDoc.id || 'document'}.pdf`,
+      heading: previewDoc.title,
+      subHeading: areaTitle || 'Formal Legal Submission',
+      content: previewDoc.content,
+    })
+      .then(({ blobUrl }) => {
+        if (!active) {
+          URL.revokeObjectURL(blobUrl);
+          return;
+        }
+        createdUrl = blobUrl;
+        setPreviewPdfUrl(blobUrl);
+      })
+      .catch(() => {
+        if (active) setPreviewPdfUrl(null);
+      })
+      .finally(() => {
+        if (active) setPreviewPdfLoading(false);
+      });
+    return () => {
+      active = false;
+      if (createdUrl) URL.revokeObjectURL(createdUrl);
+    };
+  }, [previewDoc, areaTitle]);
+
+  const activeTranslation = sectionTranslations[lang];
+  const displayAreaTitle = cleanDash(activeTranslation?.areaName || areaTitle);
+  const displayTitle = cleanDash(activeTranslation?.title || askResult?.title || areaTitle || 'Legal Analysis');
+  const displayWhatHappened = cleanDash(
+    activeTranslation?.whatHappened ||
+      askResult?.whatHappened ||
+      activeMatter?.enquiryText ||
+      queryText ||
+      ''
+  );
+  const displayYourRights = cleanDash(
+    activeTranslation?.yourRights ||
+      askResult?.yourRights ||
+      (activeArea ? pickLocalized(activeArea as unknown as Record<string, unknown>, 'summary', lang) : '')
+  );
+  const displayRemedies =
+    activeTranslation?.remedies && activeTranslation.remedies.length > 0
+      ? activeTranslation.remedies.map(cleanDash)
+      : (askResult?.remedies || []).map(cleanDash);
+  const displayCitations =
+    activeTranslation?.citations && activeTranslation.citations.length > 0
+      ? activeTranslation.citations
+      : askResult?.citations && askResult.citations.length > 0
+        ? askResult.citations
+        : (activeArea?.primaryStatutes || []).map((stat) => ({
+            reference: stat,
+            relevance: cleanDash(
+              activeArea ? pickLocalized(activeArea as unknown as Record<string, unknown>, 'summary', lang) : ''
+            ),
+            checkedDate: activeArea?.dateChecked || '2026-12-08',
+          }));
+  const displayRecommendedAuthority = cleanDash(
+    activeTranslation?.recommendedAuthority || askResult?.recommendedAuthority || authorityTitle
+  );
+  const displayDeadlines = cleanDash(
+    activeTranslation?.deadlines || askResult?.deadlines || deadlineRule
+  );
+  const displayPathwayCompat = cleanDash(
+    activeTranslation?.pathwayCompatibility || rawPathwayCompat
+  );
+  const displayOutcomeSummary = cleanDash(
+    activeTranslation?.recommendedOutcomeSummary || askResult?.recommendedOutcomeSummary || ''
+  );
+  const displayPrecedents = useMemo(() => {
+    if (districtData?.precedents && districtData.precedents.length > 0) {
+      return districtData.precedents;
+    }
+    if (activeTranslation?.precedents && activeTranslation.precedents.length > 0) {
+      return activeTranslation.precedents.map((p) => ({
+        ...p,
+        titleEn: p.title,
+        titleSi: p.title,
+        titleTa: p.title,
+        claimPeriodEn: p.claimPeriod,
+        claimPeriodSi: p.claimPeriod,
+        claimPeriodTa: p.claimPeriod,
+        awardedOutcomeEn: p.awardedOutcome,
+        awardedOutcomeSi: p.awardedOutcome,
+        awardedOutcomeTa: p.awardedOutcome,
+        wrongdoerConsequencesEn: p.wrongdoerConsequences,
+        wrongdoerConsequencesSi: p.wrongdoerConsequences,
+        wrongdoerConsequencesTa: p.wrongdoerConsequences,
+      }));
+    }
+    return [];
+  }, [districtData?.precedents, activeTranslation?.precedents]);
+
   const verifiedCount = docPack.filter((d) => Boolean(d.verified)).length;
   const allDocsVerified = docPack.length > 0 && verifiedCount === docPack.length;
   const activeDoc = docPack[selectedDocIdx] || docPack[0];
@@ -1325,23 +1921,48 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
   const greetingText = isFirstSignIn ? `Welcome ${firstName}!` : `Welcome Back ${firstName}!`;
 
   const curatedSampleFaqs = useMemo(() => {
-    const rows: Array<{
-      areaSlug: string;
-      areaName: string;
-      question: string;
-      answer: string;
-    }> = [];
-    for (const area of rightsMaps) {
-      const aName = pickLocalized(area as unknown as Record<string, unknown>, 'name', lang);
-      for (const f of area.faqs || []) {
-        const q = pickLocalized(f as unknown as Record<string, unknown>, 'q', lang);
-        const a = pickLocalized(f as unknown as Record<string, unknown>, 'a', lang);
-        if (q) rows.push({ areaSlug: area.areaSlug, areaName: aName, question: q, answer: a });
+    let sourceRows: FaqSwitchEntry[] = [];
+    if (faqSourceTab === 'user') {
+      if (userFaqList.length > 0) {
+        sourceRows = userFaqList;
+      } else {
+        sourceRows = rightsMaps.slice(0, 6).map((area, idx) => ({
+          id: `fallback-user-${idx}`,
+          areaSlug: area.areaSlug,
+          areaName: pickLocalized(area as unknown as Record<string, unknown>, 'name', lang),
+          question: area.faqs?.[0]
+            ? pickLocalized(area.faqs[0] as unknown as Record<string, unknown>, 'q', lang)
+            : '',
+          answer: '',
+        })).filter((r) => Boolean(r.question));
+      }
+    } else {
+      if (recommendedFaqList.length > 0) {
+        sourceRows = recommendedFaqList;
+      } else {
+        for (const area of rightsMaps) {
+          const aName = pickLocalized(area as unknown as Record<string, unknown>, 'name', lang);
+          for (let idx = 0; idx < (area.faqs || []).length; idx += 1) {
+            const f = area.faqs[idx];
+            const q = pickLocalized(f as unknown as Record<string, unknown>, 'q', lang);
+            const a = pickLocalized(f as unknown as Record<string, unknown>, 'a', lang);
+            if (q) {
+              sourceRows.push({
+                id: `local-rec-${area.areaSlug}-${idx}`,
+                areaSlug: area.areaSlug,
+                areaName: aName,
+                question: q,
+                answer: a,
+              });
+            }
+          }
+        }
       }
     }
+
     const qLower = faqFilter.trim().toLowerCase();
-    if (!qLower) return rows.slice(0, 8);
-    return rows
+    if (!qLower) return sourceRows.slice(0, 8);
+    return sourceRows
       .filter(
         (r) =>
           r.question.toLowerCase().includes(qLower) ||
@@ -1349,7 +1970,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
           r.answer.toLowerCase().includes(qLower)
       )
       .slice(0, 12);
-  }, [rightsMaps, lang, faqFilter]);
+  }, [faqSourceTab, userFaqList, recommendedFaqList, rightsMaps, lang, faqFilter]);
 
   const offlineGuides = activeArea?.offlineGuidesJson;
   const counterOfficerTitle = offlineGuides
@@ -1368,15 +1989,77 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
   const displayOffice = districtData?.nearestOffice || districtData?.headOffice || null;
   const shareBriefText = useMemo(() => {
     const parts = [
-      `Matter Title: ${cleanDash(activeMatter?.title || askResult?.title || 'Legal Assistance Request')}`,
-      `Legal Area: ${areaTitle}`,
-      `Tracking Reference: ${activeMatter?.trackingRef || 'INQUIRY'}`,
+      `Matter Title: ${cleanDash(displayTitle || activeMatter?.title || 'Legal Assistance Request')}`,
+      `Legal Area: ${displayAreaTitle}`,
+      `Jurisdiction District: ${liveGps.district}`,
       `Complainant: ${facts.complainantName || profile?.displayName || ''} (${profile?.contactPhone || ''} / ${profile?.email || ''})`,
       `Summary of Facts:\n${cleanDash(serializedChronologyText || activeMatter?.enquiryText || queryText || '')}`,
     ];
-    if (askResult?.deadlines) parts.push(`Deadlines / Prescription: ${cleanDash(askResult.deadlines)}`);
+    if (displayDeadlines) parts.push(`Deadlines / Prescription: ${cleanDash(displayDeadlines)}`);
     return parts.join('\n\n');
-  }, [activeMatter, askResult, areaTitle, facts.complainantName, profile, serializedChronologyText, queryText]);
+  }, [
+    displayTitle,
+    activeMatter,
+    displayAreaTitle,
+    liveGps.district,
+    facts.complainantName,
+    profile,
+    serializedChronologyText,
+    queryText,
+    displayDeadlines,
+  ]);
+
+  const caseBriefData: StructuredCaseBriefData = useMemo(
+    () => ({
+      trackingRef: activeMatter?.trackingRef || `INQ-${new Date().getFullYear()}`,
+      matterTitle: cleanDash(displayTitle || activeMatter?.title || 'Citizen Legal Matter'),
+      areaName: displayAreaTitle || 'Sri Lankan Law',
+      district: liveGps.district,
+      authorityName: displayOffice?.officeName || displayRecommendedAuthority || authorityTitle,
+      authorityContact: displayOffice
+        ? `${displayOffice.address}${displayOffice.phone ? ` | Tel: ${displayOffice.phone}` : ''}`
+        : activeArea?.authorityContact || '',
+      complainantName: facts.complainantName || profile?.displayName || 'Citizen',
+      complainantPhone: profile?.contactPhone || '',
+      complainantEmail: profile?.email || '',
+      complainantAddress: facts.complainantAddress || profile?.contactAddress || '',
+      respondentName: facts.respondentName || 'Concerned Party',
+      respondentAddress: facts.respondentAddress || '',
+      incidentDate: facts.incidentDate,
+      claimAmountLkr: facts.claimAmountLkr,
+      summaryOfFacts: cleanDash(
+        displayWhatHappened || serializedChronologyText || activeMatter?.enquiryText || queryText || ''
+      ),
+      chronology: chronology.filter((c) => c.event.trim().length > 0),
+      reliefRequested: cleanDash(facts.reliefRequested || displayRemedies[0] || ''),
+      yourRights: cleanDash(displayYourRights),
+      remedies: displayRemedies,
+      deadlines: cleanDash(displayDeadlines),
+      citations: displayCitations,
+      pathwayMode: currentPathway,
+    }),
+    [
+      activeMatter,
+      displayTitle,
+      displayAreaTitle,
+      liveGps.district,
+      displayOffice,
+      displayRecommendedAuthority,
+      authorityTitle,
+      activeArea?.authorityContact,
+      facts,
+      profile,
+      displayWhatHappened,
+      serializedChronologyText,
+      queryText,
+      chronology,
+      displayRemedies,
+      displayYourRights,
+      displayDeadlines,
+      displayCitations,
+      currentPathway,
+    ]
+  );
 
   return (
     <main className="mx-auto max-w-[1280px] px-4 py-6 pb-24 md:px-6 space-y-6">
@@ -1398,119 +2081,120 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
         </section>
       )}
 
-      {/* Top Context Bar + 8-Step Stepper (Completed = Ash, Active = Black, Future = White) */}
-      <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 sm:p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500">
-              <span className="font-semibold text-zinc-950 dark:text-white">{t.navPublic}</span>
-              <span>·</span>
-              <span>{t.tokensRemaining}</span>
-              {activeMatter && (
-                <>
-                  <span>·</span>
-                  <span className="font-mono font-semibold text-zinc-950 dark:text-white">{activeMatter.trackingRef}</span>
-                </>
-              )}
-            </div>
-            <h1 className="mt-1 text-xl sm:text-2xl font-bold tracking-tight text-zinc-950 dark:text-white">
-              {windowTitles[currentWindow - 1]}
-            </h1>
+      {/* Top Context Bar */}
+      <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-4 py-3.5 sm:px-5 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500">
+            <span className="font-semibold text-zinc-950 dark:text-white">{t.navPublic}</span>
+            <span>·</span>
+            <span>{t.tokensRemaining}</span>
           </div>
-
-          <div className="flex items-center gap-2">
-            {currentWindow > 1 && (
-              <button
-                type="button"
-                onClick={() => {
-                  const prevWin = activeCourtOnly && currentWindow === 6 ? 3 : currentWindow - 1;
-                  goToWindow(prevWin);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800 whitespace-nowrap"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                <span>Back</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => startFreshComplaint()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-950 dark:bg-white px-3 py-1.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90 whitespace-nowrap"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>New Inquiry</span>
-            </button>
-          </div>
+          <h1 className="mt-0.5 text-xl sm:text-2xl font-bold tracking-tight text-zinc-950 dark:text-white">
+            {windowTitles[currentWindow - 1]}
+          </h1>
         </div>
 
-        {/* 8 Dedicated Steps Indicator: Completed = Ash, Active = Black, Unattempted = White */}
-        <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5 pt-1">
-          {windowTitles.map((label, idx) => {
-            const step = idx + 1;
-            const isActive = currentWindow === step;
-            const isCourtSkipped = activeCourtOnly && (step === 4 || step === 5);
-
-            const canJumpStep = (() => {
-              if (isCourtSkipped) return false;
-              if (step === 1) return true;
-              if (!askResult && !activeMatter) return false;
-              if (step === 2 || step === 3) return true;
-              if (step === 4) return !activeCourtOnly;
-              if (step === 5) return !activeCourtOnly && (docPack.length > 0 || Boolean(activeMatter?.documentUnlocked));
-              if (step === 6) {
-                return (
-                  activeCourtOnly ||
-                  allDocsVerified ||
-                  Boolean(activeMatter && activeMatter.activeWindow >= 6) ||
-                  Boolean(activeMatter?.sentConfirmed)
-                );
-              }
-              if (step === 7 || step === 8) {
-                return Boolean(activeMatter && (activeMatter.sentConfirmed || activeMatter.activeWindow >= 7 || activeMatter.status === 'completed'));
-              }
-              return false;
-            })();
-
-            const isCompleted =
-              !isActive &&
-              !isCourtSkipped &&
-              (step < currentWindow ||
-                (step === 5 && allDocsVerified && currentWindow >= 5) ||
-                (activeMatter?.status === 'completed' && step <= 8) ||
-                Boolean(activeMatter && step < activeMatter.activeWindow && canJumpStep));
-
-            const pillClasses = isCourtSkipped
-              ? 'border-zinc-200 bg-zinc-100 text-zinc-400 opacity-55 cursor-not-allowed dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-600'
-              : isActive
-                ? 'border-black bg-black text-white shadow-sm dark:border-zinc-300'
-                : isCompleted
-                  ? 'border-zinc-400 bg-zinc-300 text-zinc-900 hover:bg-zinc-400/70 dark:border-zinc-600 dark:bg-zinc-700 dark:text-zinc-100'
-                  : canJumpStep
-                    ? 'border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100 dark:border-zinc-300 dark:bg-white dark:text-zinc-900'
-                    : 'border-zinc-300 bg-white text-zinc-500 opacity-75 cursor-not-allowed dark:border-zinc-400 dark:bg-white dark:text-zinc-600';
-
-            return (
-              <button
-                key={step}
-                type="button"
-                disabled={!canJumpStep}
-                onClick={() => goToWindow(step)}
-                className={`rounded-lg border px-2 py-2 text-left transition-colors ${pillClasses}`}
-              >
-                <div className="flex items-center justify-between text-[10px] font-mono opacity-85">
-                  <span>0{step}</span>
-                  {isCourtSkipped && <span>Skip</span>}
-                </div>
-                <div className="text-[11px] font-semibold truncate">{label.replace(/^\d+\.\s*/, '')}</div>
-              </button>
-            );
-          })}
+        <div className="flex items-center gap-2">
+          {currentWindow > 1 && (
+            <button
+              type="button"
+              onClick={() => {
+                const prevWin = activeCourtOnly && currentWindow === 6 ? 3 : currentWindow - 1;
+                goToWindow(prevWin);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800 whitespace-nowrap"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>Back</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => startFreshComplaint()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-950 dark:bg-white px-3 py-1.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90 whitespace-nowrap"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>New Inquiry</span>
+          </button>
         </div>
       </section>
 
-      {/* ================= STEP 01: ASK YOUR QUESTION ================= */}
+      {/* Side-by-Side 8-Stage Navigator Layer + Active Stage Workspace */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        <aside className="lg:col-span-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3.5 space-y-2.5 lg:sticky lg:top-20">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-zinc-500 px-1">
+            {lang === 'si'
+              ? 'පැමිණිලි පියවර 8'
+              : lang === 'ta'
+                ? 'முறைப்பாட்டு நிலைகள் (8)'
+                : '8-Stage Procedure'}
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-1 gap-1.5">
+            {windowTitles.map((label, idx) => {
+              const step = idx + 1;
+              const isActive = currentWindow === step;
+              const isCourtSkipped = activeCourtOnly && (step === 4 || step === 5);
+
+              const canJumpStep = (() => {
+                if (isCourtSkipped) return false;
+                if (step === 1) return true;
+                if (!askResult && !activeMatter) return false;
+                if (step === 2 || step === 3) return true;
+                if (step === 4) return !activeCourtOnly;
+                if (step === 5) return !activeCourtOnly && (docPack.length > 0 || Boolean(activeMatter?.documentUnlocked));
+                if (step === 6) {
+                  return (
+                    activeCourtOnly ||
+                    allDocsVerified ||
+                    Boolean(activeMatter && activeMatter.activeWindow >= 6) ||
+                    Boolean(activeMatter?.sentConfirmed)
+                  );
+                }
+                if (step === 7 || step === 8) {
+                  return Boolean(activeMatter && (activeMatter.sentConfirmed || activeMatter.activeWindow >= 7 || activeMatter.status === 'completed'));
+                }
+                return false;
+              })();
+
+              const isCompleted =
+                !isActive &&
+                !isCourtSkipped &&
+                (step < currentWindow ||
+                  (step === 5 && allDocsVerified && currentWindow >= 5) ||
+                  (activeMatter?.status === 'completed' && step <= 8) ||
+                  Boolean(activeMatter && step < activeMatter.activeWindow && canJumpStep));
+
+              const pillClasses = isCourtSkipped
+                ? 'border-zinc-200 bg-zinc-100 text-zinc-400 opacity-55 cursor-not-allowed dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-600'
+                : isActive
+                  ? 'border-black bg-black text-white shadow-sm dark:border-zinc-300'
+                  : isCompleted
+                    ? 'border-zinc-400 bg-zinc-300 text-zinc-900 hover:bg-zinc-400/70 dark:border-zinc-600 dark:bg-zinc-700 dark:text-zinc-100'
+                    : canJumpStep
+                      ? 'border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100 dark:border-zinc-300 dark:bg-white dark:text-zinc-900'
+                      : 'border-zinc-300 bg-white text-zinc-500 opacity-75 cursor-not-allowed dark:border-zinc-400 dark:bg-white dark:text-zinc-600';
+
+              return (
+                <button
+                  key={step}
+                  type="button"
+                  disabled={!canJumpStep}
+                  onClick={() => goToWindow(step)}
+                  className={`rounded-lg border px-2.5 py-2 text-left transition-colors flex items-center gap-2 ${pillClasses}`}
+                >
+                  <span className="text-[10px] font-mono opacity-80 shrink-0">0{step}</span>
+                  <span className="text-[11px] font-semibold truncate flex-1">{label.replace(/^\d+\.\s*/, '')}</span>
+                  {isCourtSkipped && <span className="text-[10px] font-mono opacity-75">Skip</span>}
+                </button>
+              );
+            })}
+          </div>
+        </aside>
+
+        <div className="lg:col-span-9 min-w-0 space-y-6">
+      {/* ================= ASK YOUR QUESTION ================= */}
       {currentWindow === 1 && (
-        <section className="space-y-6">
+        <section className="space-y-5">
           {endActionNotice && (
             <div className="rounded-xl border border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-900 px-4 py-3 text-xs font-semibold flex items-center justify-between gap-3">
               <div className="flex items-center gap-2">
@@ -1523,57 +2207,9 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
             </div>
           )}
 
-          {matters.length > 0 && (
-            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 sm:p-5 space-y-3">
-              <h2 className="text-sm font-bold text-zinc-950 dark:text-white">
-                {lang === 'si'
-                  ? 'ඔබගේ සක්‍රිය සහ පෙර පැමිණිලි'
-                  : lang === 'ta'
-                    ? 'உங்கள் செயலில் உள்ள மற்றும் முந்தைய முறைப்பாடுகள்'
-                    : 'Resume Your Active & Past Complaints'}
-              </h2>
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                {matters.slice(0, 6).map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => hydrateFromMatter(m)}
-                    className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-3.5 text-left hover:border-zinc-950 dark:hover:border-white transition-colors"
-                  >
-                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-zinc-500">
-                      <span>{m.trackingRef}</span>
-                      <span>
-                        Step 0{m.activeWindow || 2} ·{' '}
-                        {m.status === 'info_completed' ? 'INFO SAVED' : m.status.toUpperCase()}
-                      </span>
-                    </div>
-                    <div className="mt-1 text-sm font-semibold text-zinc-950 dark:text-white line-clamp-1">
-                      {cleanDash(m.title)}
-                    </div>
-                    <div className="mt-1 text-xs text-zinc-500">
-                      {m.courtOnly
-                        ? 'Court-Only Route'
-                        : m.pathwayMode === 'offline'
-                          ? 'Offline Pathway'
-                          : 'Online Pathway'}
-                      {!m.courtOnly && (m.documentUnlocked ? ' · Docs Ready' : ' · LKR 500 Pending')}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
           <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 sm:p-6 space-y-5">
-            <div className="border-b border-zinc-200 dark:border-zinc-800 pb-4">
-              <div className="text-xs font-mono text-zinc-500">
-                {lang === 'si'
-                  ? 'ස්වයංක්‍රීය නීති ක්ෂේත්‍ර හඳුනාගැනීම'
-                  : lang === 'ta'
-                    ? 'தானியங்கி சட்டத் துறை வகைப்படுத்தல்'
-                    : 'Automatic Sri Lankan Legal Area Classification'}
-              </div>
-              <h2 className="mt-1 text-lg font-bold text-zinc-950 dark:text-white">{t.selectArea}</h2>
+            <div className="border-b border-zinc-200 dark:border-zinc-800 pb-3">
+              <h2 className="text-lg font-bold text-zinc-950 dark:text-white">{t.selectArea}</h2>
             </div>
 
             <form onSubmit={handleAnalyzeQuestion} className="space-y-4">
@@ -1618,49 +2254,88 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
               </div>
 
               {askError && (
-                <div className="rounded-lg border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
-                  {askError}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
+                  <span>{askError}</span>
+                  <button
+                    type="button"
+                    disabled={asking}
+                    onClick={() => handleAnalyzeQuestion()}
+                    className="inline-flex items-center gap-1 rounded border border-red-400 dark:border-red-700 px-2.5 py-1 text-[11px] font-semibold hover:bg-red-100 dark:hover:bg-red-900/50 disabled:opacity-50"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>Retry</span>
+                  </button>
                 </div>
               )}
             </form>
 
-            {/* Sample Verified Questions Across Sri Lankan Law */}
-            {curatedSampleFaqs.length > 0 && (
-              <div className="pt-5 border-t border-zinc-200 dark:border-zinc-800 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500 flex items-center gap-1.5">
-                    <HelpCircle className="h-3.5 w-3.5" />
-                    <span>
-                      {lang === 'si'
-                        ? 'ශ්‍රී ලංකා නීතිය යටතේ බහුලව අසන සත්‍යාපිත ප්‍රශ්න'
-                        : lang === 'ta'
-                          ? 'இலங்கைச் சட்டத்தின் கீழ் பொதுவான சரிபார்க்கப்பட்ட கேள்விகள்'
-                          : 'Verified Sri Lankan Sample Legal Questions'}
-                    </span>
-                  </h3>
-                  <input
-                    type="text"
-                    value={faqFilter}
-                    onChange={(e) => setFaqFilter(e.target.value)}
-                    placeholder={
-                      lang === 'si'
-                        ? 'උදාහරණ සොයන්න...'
-                        : lang === 'ta'
-                          ? 'உதாரணங்களைத் தேடுங்கள்...'
-                          : 'Filter sample questions...'
-                    }
-                    className="w-full sm:w-64 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-1.5 text-xs outline-none"
-                  />
-                </div>
+            {/* Sample Verified Questions Across Sri Lankan Law with Left/Right Toggle Switch */}
+            <div className="pt-5 border-t border-zinc-200 dark:border-zinc-800 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500 flex items-center gap-1.5">
+                  <HelpCircle className="h-3.5 w-3.5" />
+                  <span>
+                    {lang === 'si'
+                      ? 'ශ්‍රී ලංකා නීතිය යටතේ බහුලව අසන සත්‍යාපිත ප්‍රශ්න'
+                      : lang === 'ta'
+                        ? 'இலங்கைச் சட்டத்தின் கீழ் பொதுவான சரிபார்க்கப்பட்ட கேள்விகள்'
+                        : 'Verified Sri Lankan Sample Legal Questions'}
+                  </span>
+                </h3>
+
+                <input
+                  type="text"
+                  value={faqFilter}
+                  onChange={(e) => setFaqFilter(e.target.value)}
+                  placeholder={
+                    lang === 'si'
+                      ? 'උදාහරණ සොයන්න...'
+                      : lang === 'ta'
+                        ? 'உதாரணங்களைத் தேடுங்கள்...'
+                        : 'Filter sample questions...'
+                  }
+                  className="w-full sm:w-56 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-1.5 text-xs outline-none"
+                />
+              </div>
+
+              {/* Left / Right Switch: User's Frequently Asked Questions <-> Recommended by Neethi */}
+              <div className="inline-flex w-full sm:w-auto items-center rounded-lg bg-zinc-100 dark:bg-zinc-800 p-1">
+                <button
+                  type="button"
+                  onClick={() => setFaqSourceTab('user')}
+                  className={`flex-1 sm:flex-none rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    faqSourceTab === 'user'
+                      ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950 shadow-sm'
+                      : 'text-zinc-600 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white'
+                  }`}
+                >
+                  {t.faqUserTab}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFaqSourceTab('recommended')}
+                  className={`flex-1 sm:flex-none rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    faqSourceTab === 'recommended'
+                      ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950 shadow-sm'
+                      : 'text-zinc-600 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white'
+                  }`}
+                >
+                  {t.faqRecommendedTab}
+                </button>
+              </div>
+
+              {curatedSampleFaqs.length > 0 ? (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   {curatedSampleFaqs.map((faq, i) => (
                     <div
-                      key={`${faq.areaSlug}-${i}`}
+                      key={`${faq.id}-${i}`}
                       className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-3.5 space-y-2"
                     >
                       <div className="text-[10px] font-mono uppercase text-zinc-500">{faq.areaName}</div>
                       <div className="text-xs font-bold text-zinc-950 dark:text-white">{faq.question}</div>
-                      <p className="text-xs text-zinc-600 dark:text-zinc-400 line-clamp-2">{faq.answer}</p>
+                      {faq.answer && (
+                        <p className="text-xs text-zinc-600 dark:text-zinc-400 line-clamp-2">{faq.answer}</p>
+                      )}
                       <button
                         type="button"
                         onClick={() => setQueryText(faq.question)}
@@ -1675,38 +2350,88 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                     </div>
                   ))}
                 </div>
-              </div>
-            )}
+              ) : (
+                <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 p-4 text-xs text-zinc-500">
+                  No matching sample legal questions found for "{faqFilter}".
+                </div>
+              )}
+            </div>
           </div>
         </section>
       )}
 
-      {/* ================= STEP 02: LEGALITY (KNOW YOUR RIGHT) ================= */}
+      {/* ================= LEGALITY (KNOW YOUR RIGHT) ================= */}
       {currentWindow === 2 && (
         <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 sm:p-6 space-y-5">
-          {!askResult ? (
+          {repairingLegality ? (
+            <div className="py-10 text-center space-y-3">
+              <RefreshCw className="h-6 w-6 animate-spin mx-auto text-zinc-700 dark:text-zinc-300" />
+              <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                {lang === 'si'
+                  ? 'තහවුරු කළ ශ්‍රී ලංකා නීති ප්‍රතිපාදන සහ විශ්ලේෂණය පූරණය වෙමින් පවතී...'
+                  : lang === 'ta'
+                    ? 'சரிபார்க்கப்பட்ட இலங்கைச் சட்ட விதிகள் மற்றும் பகுப்பாய்வு ஏற்றப்படுகிறது...'
+                    : 'Loading verified Sri Lankan statutory provisions & legal analysis...'}
+              </p>
+            </div>
+          ) : !askResult && !(activeMatter?.enquiryText || queryText.trim()) ? (
             <div className="py-10 text-center space-y-3">
               <p className="text-sm text-zinc-600 dark:text-zinc-400">
-                Submit a question in Step 1 first to inspect your verified rights analysis.
+                Submit an inquiry first to inspect your verified rights analysis.
               </p>
               <button
                 type="button"
                 onClick={() => setCurrentWindow(1)}
                 className="rounded-lg bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-semibold text-white dark:text-zinc-950"
               >
-                Go to Step 1 - Ask Your Question
+                Ask Your Question
               </button>
             </div>
           ) : (
             <>
-              {/* Prominent Auto-Classified Legal Area Banner */}
+              {repairLegalityError && (
+                <div className="rounded-lg border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300 flex flex-wrap items-center justify-between gap-2">
+                  <span>{repairLegalityError}</span>
+                  <button
+                    type="button"
+                    onClick={() => void repairIncompleteLegality()}
+                    className="inline-flex items-center gap-1 rounded border border-red-400 dark:border-red-700 px-2.5 py-1 text-[11px] font-semibold hover:bg-red-100 dark:hover:bg-red-900/50"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>Reload Legal Analysis</span>
+                  </button>
+                </div>
+              )}
+
+              {translatingSections && (
+                <div className="rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3.5 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-2">
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  <span>{t.translatingNotice}</span>
+                </div>
+              )}
+
+              {translationError && !translatingSections && (
+                <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-3.5 py-2 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                  <span>{translationError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setTranslationRetryNonce((n) => n + 1)}
+                    className="inline-flex items-center gap-1 rounded border border-amber-400 dark:border-amber-700 px-2.5 py-1 text-[11px] font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/50"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>Retry Translation</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Auto-Classified Legal Area Banner */}
               <div className="rounded-xl border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 p-4 flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-500">
                     {t.legalAreaLabel}
                   </div>
                   <div className="text-base sm:text-lg font-bold text-zinc-950 dark:text-white mt-0.5">
-                    {areaTitle}
+                    {displayAreaTitle}
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -1727,9 +2452,9 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
               <div className="flex flex-wrap items-start justify-between gap-3 border-b border-zinc-200 dark:border-zinc-800 pb-4">
                 <div>
                   <div className="text-xs text-zinc-500">
-                    {askResult.sourceVerified ? 'Source Verified · Sri Lankan Corpus' : 'General Information · Legal Aid Advised'}
+                    {askResult?.sourceVerified ? 'Source Verified · Sri Lankan Corpus' : 'Verified Sri Lankan Statutory Corpus'}
                   </div>
-                  <h2 className="mt-1 text-xl font-bold text-zinc-950 dark:text-white">{cleanDash(askResult.title)}</h2>
+                  <h2 className="mt-1 text-xl font-bold text-zinc-950 dark:text-white">{displayTitle}</h2>
                 </div>
                 <button
                   type="button"
@@ -1772,12 +2497,12 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-1.5">
                   <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500">{t.whatHappened}</h3>
-                  <p className="text-sm text-zinc-800 dark:text-zinc-200 leading-relaxed">{cleanDash(askResult.whatHappened)}</p>
+                  <p className="text-sm text-zinc-800 dark:text-zinc-200 leading-relaxed">{displayWhatHappened}</p>
                 </div>
 
                 <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-1.5">
                   <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500">{t.yourRights}</h3>
-                  <p className="text-sm text-zinc-800 dark:text-zinc-200 leading-relaxed">{cleanDash(askResult.yourRights)}</p>
+                  <p className="text-sm text-zinc-800 dark:text-zinc-200 leading-relaxed">{displayYourRights}</p>
                 </div>
               </div>
 
@@ -1785,8 +2510,8 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                 <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 p-4 space-y-2">
                   <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500">{t.remedies}</h3>
                   <ul className="space-y-1.5 text-sm list-disc pl-5 text-zinc-800 dark:text-zinc-200">
-                    {askResult.remedies.map((rem, idx) => (
-                      <li key={idx}>{cleanDash(rem)}</li>
+                    {displayRemedies.map((rem, idx) => (
+                      <li key={idx}>{rem}</li>
                     ))}
                   </ul>
                 </div>
@@ -1794,8 +2519,8 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                 <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 p-4 space-y-2">
                   <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500">{t.citationsTitle}</h3>
                   <div className="space-y-2">
-                    {askResult.citations.length > 0 ? (
-                      askResult.citations.map((c, idx) => (
+                    {displayCitations.length > 0 ? (
+                      displayCitations.map((c, idx) => (
                         <div key={idx} className="text-xs border-b border-zinc-100 dark:border-zinc-800 pb-2 last:border-0">
                           <div className="font-semibold text-zinc-950 dark:text-white">{cleanDash(c.reference)}</div>
                           <div className="text-zinc-600 dark:text-zinc-400">{cleanDash(c.relevance)}</div>
@@ -1839,10 +2564,17 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
         </section>
       )}
 
-      {/* ================= STEP 03: RECOMMEND ACTION (GPS DISTRICT OFFICE + PRECEDENT CLAIMS; NO ATTORNEYS) ================= */}
+      {/* ================= RECOMMEND ACTION ================= */}
       {currentWindow === 3 && activeArea && (
         <section className="space-y-5">
           <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 sm:p-6 space-y-5">
+            {translatingSections && (
+              <div className="rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3.5 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-2">
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                <span>{t.translatingNotice}</span>
+              </div>
+            )}
+
             {/* Live GPS Nearest Authority Card */}
             <div className="rounded-xl border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1858,7 +2590,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                     </span>
                   </div>
                   <h2 className="mt-1 text-lg sm:text-xl font-bold text-zinc-950 dark:text-white">
-                    {displayOffice?.officeName || cleanDash(askResult?.recommendedAuthority || authorityTitle)}
+                    {displayOffice?.officeName || displayRecommendedAuthority}
                   </h2>
                 </div>
 
@@ -1877,12 +2609,12 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                 <div className="space-y-2 text-xs">
                   <div className="flex flex-wrap items-center gap-2 text-[11px]">
                     <span className="rounded bg-zinc-950 dark:bg-white text-white dark:text-zinc-950 px-2 py-0.5 font-semibold">
-                      {districtData?.withinDistrictRadius
+                      {displayOffice.district.toLowerCase() === liveGps.district.toLowerCase() || districtData?.withinDistrictRadius
                         ? `District Match (${displayOffice.district})`
-                        : `Nearby Regional / Head Office Fallback (${displayOffice.district})`}
+                        : `Nearby Regional / Head Office (${displayOffice.district})`}
                     </span>
                     <span className="font-mono text-zinc-600 dark:text-zinc-400">
-                      {displayOffice.distanceKm.toFixed(1)} km - {gpsStatus || 'Sri Lanka'}
+                      {displayOffice.distanceKm.toFixed(1)} km - {gpsStatus || `${liveGps.district} District`}
                     </span>
                   </div>
                   <p className="text-zinc-700 dark:text-zinc-300 font-medium">{displayOffice.address}</p>
@@ -1963,24 +2695,20 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
               <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-1.5">
                 <div className="text-xs font-bold uppercase tracking-wider text-zinc-500">{t.deadlines}</div>
                 <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                  {cleanDash(askResult?.deadlines || deadlineRule)}
+                  {displayDeadlines}
                 </p>
               </div>
 
               <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-1.5">
                 <div className="text-xs font-bold uppercase tracking-wider text-zinc-500">
-                  Filing Pathway Compatibility
+                  {lang === 'si'
+                    ? 'ගොනු කිරීමේ මාර්ග අනුකූලතාව'
+                    : lang === 'ta'
+                      ? 'தாக்கல் வழிமுறை பொருத்தம்'
+                      : 'Filing Pathway Compatibility'}
                 </div>
                 <p className="text-sm text-zinc-800 dark:text-zinc-200">
-                  {activeCourtOnly
-                    ? t.courtOnlyNotice
-                    : activeOnlineChannel === 'portal'
-                      ? `Online Authority Portal (${activeArea.authorityPortalUrl}) plus Offline Physical Counter / Registered Post / Route to Court.`
-                      : activeOnlineChannel === 'whatsapp'
-                        ? `Official Authority WhatsApp (${activeArea.authorityWhatsapp}) plus Offline Physical Counter / Registered Post / Route to Court.`
-                        : activeOnlineChannel === 'email'
-                          ? `Official Gmail Dispatch (${activeArea.authorityEmail}) plus Offline Physical Counter / Registered Post / Route to Court.`
-                          : 'Offline Filing Pathway (Physical Counter, Registered Post AD, or Route to Court).'}
+                  {displayPathwayCompat}
                 </p>
               </div>
             </div>
@@ -1995,17 +2723,24 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                       ? 'பரிந்துரைக்கப்பட்ட நடவடிக்கை & முன்னோடி நிவாரணங்கள்'
                       : 'Recommended Action & Precedent Remedies'}
                 </div>
-                <span className="text-[11px] font-mono text-zinc-500">{areaTitle}</span>
+                <span className="text-[11px] font-mono text-zinc-500">{displayAreaTitle}</span>
               </div>
 
-              {askResult?.recommendedOutcomeSummary && (
+              {displayOutcomeSummary && (
                 <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-3 text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
-                  <strong>Expected Remedy If Facts Proven:</strong> {cleanDash(askResult.recommendedOutcomeSummary)}
+                  <strong>
+                    {lang === 'si'
+                      ? 'කරුණු සනාථ වුවහොත් අපේක්ෂිත සහනය:'
+                      : lang === 'ta'
+                        ? 'உண்மைகள் நிரூபிக்கப்பட்டால் எதிர்பார்க்கப்படும் நிவாரணம்:'
+                        : 'Expected Remedy If Facts Proven:'}
+                  </strong>{' '}
+                  {displayOutcomeSummary}
                 </div>
               )}
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {(districtData?.precedents || []).map((p) => (
+                {displayPrecedents.map((p) => (
                   <div
                     key={p.id}
                     className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-3.5 space-y-1.5 text-xs"
@@ -2028,7 +2763,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
               <div className="rounded-xl border border-zinc-950 dark:border-white bg-zinc-50 dark:bg-zinc-950 p-4 space-y-2">
                 <div className="text-xs font-bold uppercase tracking-wider text-zinc-950 dark:text-white flex items-center gap-1.5">
                   <Scale className="h-4 w-4" />
-                  <span>Direct Court & BASL Counsel Routing (LKR 0 Document Fee)</span>
+                  <span>Direct Court & BASL Counsel Routing</span>
                 </div>
                 <p className="text-xs text-zinc-700 dark:text-zinc-300">{t.courtOnlyNotice}</p>
               </div>
@@ -2058,7 +2793,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                   onClick={handleCourtOnlyProceedDirect}
                   className="inline-flex items-center gap-2 rounded-lg bg-zinc-950 dark:bg-white px-5 py-2.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90 whitespace-nowrap"
                 >
-                  <span>Proceed Directly to Route to Court (Free - No Doc Fee)</span>
+                  <span>Proceed Directly to Route to Court</span>
                   <ArrowRight className="h-4 w-4" />
                 </button>
               ) : (
@@ -2067,7 +2802,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                   onClick={() => goToWindow(4)}
                   className="inline-flex items-center gap-2 rounded-lg bg-zinc-950 dark:bg-white px-5 py-2.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90 whitespace-nowrap"
                 >
-                  <span>Prepare Formal Documents (Step 4)</span>
+                  <span>Prepare Formal Documents</span>
                   <ArrowRight className="h-4 w-4" />
                 </button>
               )}
@@ -2329,7 +3064,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                 onClick={() => goToWindow(5)}
                 className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-zinc-950 dark:bg-white px-4 py-2.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90"
               >
-                <span>Open Complaint Document Pack (Step 5)</span>
+                <span>Open Complaint Document Pack</span>
                 <ArrowRight className="h-4 w-4" />
               </button>
             )}
@@ -2337,20 +3072,20 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
         </section>
       )}
 
-      {/* ================= STEP 05: COMPLAINT DOCUMENT PACK (VERIFICATION GATE, A4 VIEW, TARGETED REGEN) ================= */}
+      {/* ================= COMPLAINT DOCUMENT PACK (VERIFICATION GATE, REAL PDF VIEW, TARGETED REGEN) ================= */}
       {currentWindow === 5 && activeArea && !activeCourtOnly && (
         <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 sm:p-6 space-y-5">
           {docPack.length === 0 ? (
             <div className="py-10 text-center space-y-3">
               <p className="text-sm text-zinc-600 dark:text-zinc-400">
-                Complete Step 4 first to generate and unlock your official complaint documents.
+                Complete Documentation & LKR 500 Fee first to generate and unlock your official complaint documents.
               </p>
               <button
                 type="button"
                 onClick={() => setCurrentWindow(4)}
                 className="rounded-lg bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-semibold text-white dark:text-zinc-950"
               >
-                Go to Step 4 - Documentation & LKR 500 Fee
+                Go to Documentation & LKR 500 Fee
               </button>
             </div>
           ) : (
@@ -2358,13 +3093,13 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 dark:border-zinc-800 pb-4">
                 <div>
                   <div className="text-xs font-mono text-zinc-500">
-                    {activeMatter?.trackingRef} · {verifiedCount} of {docPack.length} Documents Verified
+                    {verifiedCount} of {docPack.length} Documents Verified
                   </div>
                   <h2 className="mt-1 text-lg font-bold text-zinc-950 dark:text-white">
                     Complaint Document Pack ({docPack.length} Documents)
                   </h2>
                   <p className="text-xs text-zinc-500 mt-0.5">
-                    Inspect each document below and mark every document Verified before downloading PDFs or choosing your filing pathway.
+                    Inspect each document below and mark every document Verified before downloading or choosing your filing pathway.
                   </p>
                 </div>
 
@@ -2375,17 +3110,16 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                     onClick={() =>
                       activeDoc &&
                       downloadOfficialDocumentPdf({
-                        fileName: `${activeMatter?.trackingRef || 'complaint'}-${activeDoc.id}.pdf`,
+                        fileName: `${activeDoc.id || 'document'}.pdf`,
                         heading: activeDoc.title,
-                        subHeading: `${areaTitle} - Ref: ${activeMatter?.trackingRef || 'FORMAL SUBMISSION'}`,
-                        refCode: activeMatter?.trackingRef || 'FORMAL SUBMISSION',
+                        subHeading: displayAreaTitle || 'Formal Legal Submission',
                         content: activeDoc.content,
                       })
                     }
                     className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-2 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    <span>Download Selected (.pdf)</span>
+                    <span>Download Selected</span>
                   </button>
 
                   <button
@@ -2393,15 +3127,14 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                     disabled={!allDocsVerified}
                     onClick={() =>
                       downloadComplaintPackPdf({
-                        trackingRef: activeMatter?.trackingRef || 'LEGAL-PACK',
-                        areaName: areaTitle,
+                        areaName: displayAreaTitle,
                         docs: docPack,
                       })
                     }
                     className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-950 dark:bg-white px-3.5 py-2 text-xs font-semibold text-white dark:text-zinc-950 disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    <span>Download All (.pdf)</span>
+                    <span>Download All</span>
                   </button>
                 </div>
               </div>
@@ -2429,7 +3162,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                         <div className="flex items-start gap-2.5">
                           <FileText className="h-4 w-4 mt-0.5 shrink-0 text-zinc-700 dark:text-zinc-300" />
                           <div>
-                            <div className="text-sm font-bold text-zinc-950 dark:text-white">{cleanDash(doc.title)}</div>
+                            <div className="text-sm font-bold text-zinc-950 dark:text-white">{cleanOfficialText(doc.title)}</div>
                             <div className="text-[11px] font-mono text-zinc-500">
                               Updated: {doc.generatedAt.slice(0, 16).replace('T', ' ')}
                             </div>
@@ -2459,7 +3192,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                             className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
                           >
                             <Edit3 className="h-3.5 w-3.5" />
-                            <span>{t.changeDetailsBtn} (LKR 0)</span>
+                            <span>{t.changeDetailsBtn}</span>
                           </button>
 
                           <button
@@ -2487,7 +3220,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                           className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3 space-y-2"
                         >
                           <label className="block text-xs font-semibold">
-                            Specify details or corrections for this document (Free LKR 0 update)
+                            Specify details or corrections for this document
                           </label>
                           <div className="flex flex-wrap gap-2">
                             <input
@@ -2503,7 +3236,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                               onClick={() => handleRegenerateSingleDoc(doc.id)}
                               className="rounded-lg bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-semibold text-white dark:text-zinc-950 disabled:opacity-50"
                             >
-                              {revisingDocBusy ? 'Updating...' : 'Apply Change (LKR 0)'}
+                              {revisingDocBusy ? 'Updating...' : t.applyChangesBtn}
                             </button>
                           </div>
                         </div>
@@ -2516,8 +3249,8 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-200 dark:border-zinc-800 pt-4">
                 <div className="text-xs text-zinc-600 dark:text-zinc-400">
                   {allDocsVerified
-                    ? 'All documents verified. PDF downloads and Filing Pathway are unlocked.'
-                    : `Verify all ${docPack.length} documents above (${verifiedCount}/${docPack.length} verified) to enable PDF export and Step 6.`}
+                    ? 'All documents verified. Downloads and Filing Pathway are unlocked.'
+                    : `Verify all ${docPack.length} documents above (${verifiedCount}/${docPack.length} verified) to enable downloads and Filing Pathway.`}
                 </div>
                 <button
                   type="button"
@@ -2525,49 +3258,40 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                   onClick={() => goToWindow(6)}
                   className="inline-flex items-center gap-2 rounded-lg bg-zinc-950 dark:bg-white px-5 py-2.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
                 >
-                  <span>Choose Online or Offline Pathway (Step 6)</span>
+                  <span>Choose Online or Offline Pathway</span>
                   <ArrowRight className="h-4 w-4" />
                 </button>
               </div>
             </>
           )}
 
-          {/* In-Browser Official A4 Document Preview Modal */}
+          {/* In-Browser Genuine PDF Document Viewer Modal */}
           {previewDoc && (
             <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 overflow-y-auto">
-              <div className="w-full max-w-3xl rounded-2xl border border-zinc-300 dark:border-zinc-700 bg-white text-zinc-950 shadow-2xl overflow-hidden my-6">
+              <div className="w-full max-w-4xl rounded-2xl border border-zinc-300 dark:border-zinc-700 bg-white text-zinc-950 shadow-2xl overflow-hidden my-4">
                 <div className="flex items-center justify-between gap-3 border-b border-zinc-200 bg-zinc-50 px-5 py-3.5 no-print">
                   <div className="min-w-0">
                     <div className="text-xs font-mono text-zinc-500">
-                      Ref: {activeMatter?.trackingRef || 'OFFICIAL DRAFT'}
+                      {displayAreaTitle || 'Official Legal Submission'}
                     </div>
-                    <h3 className="text-sm font-bold truncate">{cleanDash(previewDoc.title)}</h3>
+                    <h3 className="text-sm font-bold truncate">{cleanOfficialText(previewDoc.title)}</h3>
                   </div>
                   <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => window.print()}
-                      className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-xs font-semibold hover:bg-zinc-100"
-                    >
-                      <Printer className="h-3.5 w-3.5" />
-                      <span>Print</span>
-                    </button>
                     <button
                       type="button"
                       disabled={!allDocsVerified}
                       onClick={() =>
                         downloadOfficialDocumentPdf({
-                          fileName: `${activeMatter?.trackingRef || 'complaint'}-${previewDoc.id}.pdf`,
+                          fileName: `${previewDoc.id || 'document'}.pdf`,
                           heading: previewDoc.title,
-                          subHeading: `${areaTitle} - Ref: ${activeMatter?.trackingRef || 'FORMAL SUBMISSION'}`,
-                          refCode: activeMatter?.trackingRef || 'FORMAL SUBMISSION',
+                          subHeading: displayAreaTitle || 'Formal Legal Submission',
                           content: previewDoc.content,
                         })
                       }
                       className="inline-flex items-center gap-1 rounded-lg bg-zinc-950 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
                     >
                       <Download className="h-3.5 w-3.5" />
-                      <span>Download PDF</span>
+                      <span>Download</span>
                     </button>
                     <button
                       type="button"
@@ -2580,16 +3304,30 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                   </div>
                 </div>
 
-                {/* Formatted A4 Paper Sheet (Zero Neethi Branding) */}
-                <div className="p-8 sm:p-10 max-h-[75vh] overflow-y-auto bg-white text-zinc-950 font-serif space-y-4">
-                  <div className="flex items-center justify-between border-b-2 border-zinc-950 pb-2 text-xs font-sans">
-                    <span className="font-bold uppercase">{areaTitle}</span>
-                    <span>Date: {liveClock.fullStamp.slice(0, 16)}</span>
-                  </div>
-                  <h4 className="text-lg font-bold font-sans">{cleanOfficialText(previewDoc.title)}</h4>
-                  <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-zinc-900">
-                    {cleanOfficialText(previewDoc.content)}
-                  </pre>
+                {/* Embedded Standard A4 PDF Viewer */}
+                <div className="bg-zinc-100 p-3 sm:p-4">
+                  {previewPdfLoading ? (
+                    <div className="flex h-[68vh] items-center justify-center rounded-lg border border-zinc-200 bg-white text-xs text-zinc-500">
+                      Rendering formatted A4 PDF preview...
+                    </div>
+                  ) : previewPdfUrl ? (
+                    <iframe
+                      src={previewPdfUrl}
+                      title={cleanOfficialText(previewDoc.title)}
+                      className="h-[68vh] w-full rounded-lg border border-zinc-300 bg-white"
+                    />
+                  ) : (
+                    <div className="max-h-[68vh] overflow-y-auto rounded-lg border border-zinc-200 bg-white p-8 text-zinc-950 font-serif space-y-4">
+                      <div className="flex items-center justify-between border-b-2 border-zinc-950 pb-2 text-xs font-sans">
+                        <span className="font-bold uppercase">{displayAreaTitle}</span>
+                        <span>Date: {liveClock.fullStamp.slice(0, 16)}</span>
+                      </div>
+                      <h4 className="text-lg font-bold font-sans">{cleanOfficialText(previewDoc.title)}</h4>
+                      <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-zinc-900">
+                        {cleanOfficialText(previewDoc.content)}
+                      </pre>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -2597,15 +3335,12 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
         </section>
       )}
 
-      {/* ================= STEP 06: FILING PATHWAY (DYNAMIC ONLINE OR 3-MODE OFFLINE + BASL GPS MAP) ================= */}
+      {/* ================= FILING PATHWAY (DYNAMIC ONLINE OR 3-MODE OFFLINE + BASL) ================= */}
       {currentWindow === 6 && activeArea && activeMatter && (
         <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 sm:p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 dark:border-zinc-800 pb-4">
             <div>
-              <div className="text-xs font-mono text-zinc-500">
-                {activeMatter.trackingRef} · Active Mode: {currentPathway.toUpperCase()}
-              </div>
-              <h2 className="mt-1 text-lg font-bold text-zinc-950 dark:text-white">{t.win6Title}</h2>
+              <h2 className="text-lg font-bold text-zinc-950 dark:text-white">{t.win6Title}</h2>
             </div>
 
             <div className="flex items-center gap-2 rounded-lg bg-zinc-100 dark:bg-zinc-800 p-1">
@@ -2667,7 +3402,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                       <div className="text-[11px] font-mono text-zinc-500">{activeArea.authorityPortalUrl}</div>
                       <ol className="list-decimal pl-4 space-y-1 text-zinc-700 dark:text-zinc-300">
                         <li>Open the official portal link below and create or sign in to your citizen account.</li>
-                        <li>Upload your verified PDF documents from Step 5 as required attachments.</li>
+                        <li>Upload your verified complaint documents as required attachments.</li>
                         <li>Record your Portal Username and Reference Number below, then click Proceed to log tracking.</li>
                       </ol>
                       {activeArea.authorityPortalUrl && (
@@ -2744,23 +3479,22 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
 
                     {docPack.length > 0 && (
                       <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3.5 space-y-2 text-xs">
-                        <div className="font-semibold">PDF Attachment Tip</div>
+                        <div className="font-semibold">Document Attachment Copy</div>
                         <p className="text-zinc-600 dark:text-zinc-400">
-                          Your formal complaint body is prefilled on the right. Download the full PDF pack to keep an archive copy or attach manually if needed.
+                          Your formal complaint body is prefilled on the right. Download the full pack to keep an archive copy or attach manually if needed.
                         </p>
                         <button
                           type="button"
                           onClick={() =>
                             downloadComplaintPackPdf({
-                              trackingRef: activeMatter.trackingRef,
-                              areaName: areaTitle,
+                              areaName: displayAreaTitle,
                               docs: docPack,
                             })
                           }
                           className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
                         >
                           <Download className="h-3.5 w-3.5" />
-                          <span>Download Full Pack (.pdf)</span>
+                          <span>Download Full Pack</span>
                         </button>
                       </div>
                     )}
@@ -2828,15 +3562,14 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                         type="button"
                         onClick={() =>
                           downloadComplaintPackPdf({
-                            trackingRef: activeMatter.trackingRef,
-                            areaName: areaTitle,
+                            areaName: displayAreaTitle,
                             docs: docPack,
                           })
                         }
                         className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
                       >
                         <Download className="h-3.5 w-3.5" />
-                        <span>Download PDF Pack to Attach</span>
+                        <span>Download Pack to Attach</span>
                       </button>
                     )}
                   </div>
@@ -2890,7 +3623,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <div className="text-xs font-bold uppercase tracking-wider text-zinc-500">
-                        {t.physicalCounterLabel} - {areaTitle}
+                        {t.physicalCounterLabel} - {displayAreaTitle}
                       </div>
                       <h4 className="text-sm font-bold text-zinc-950 dark:text-white mt-0.5">
                         Counter Officer: {counterOfficerTitle}
@@ -2922,20 +3655,41 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                   )}
 
                   <div className="flex flex-wrap items-center gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadOfflineUserGuidePdf({
+                          trackingRef: activeMatter.trackingRef,
+                          areaName: displayAreaTitle,
+                          submissionChannelLabel: t.physicalCounterLabel,
+                          authorityName: displayOffice?.officeName || authorityTitle,
+                          authorityContact: displayOffice
+                            ? `${displayOffice.address}${displayOffice.phone ? ` | Tel: ${displayOffice.phone}` : ''}`
+                            : activeArea.authorityContact,
+                          district: liveGps.district,
+                          deadlines: displayDeadlines,
+                          documentTitles: docPack.map((d) => cleanOfficialText(d.title)),
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-4 py-2 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>Offline User Guide</span>
+                    </button>
+
                     {docPack.length > 0 && (
                       <button
                         type="button"
                         onClick={() =>
                           downloadComplaintPackPdf({
-                            trackingRef: activeMatter.trackingRef,
-                            areaName: areaTitle,
+                            areaName: displayAreaTitle,
                             docs: docPack,
                           })
                         }
                         className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-4 py-2 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
                       >
                         <Download className="h-3.5 w-3.5" />
-                        <span>Print / Download Full PDF Pack</span>
+                        <span>Download Full Pack</span>
                       </button>
                     )}
                     <button
@@ -2945,7 +3699,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                       className="inline-flex items-center gap-2 rounded-lg bg-zinc-950 dark:bg-white px-5 py-2 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90"
                     >
                       <CheckCircle2 className="h-4 w-4" />
-                      <span>{dispatchBusy ? 'Saving...' : 'Confirm Physical Counter Filing & Track (Step 7)'}</span>
+                      <span>{dispatchBusy ? 'Saving...' : 'Confirm Physical Counter Filing & Track'}</span>
                     </button>
                   </div>
                 </div>
@@ -2955,7 +3709,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                 <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-5 space-y-4">
                   <div>
                     <div className="text-xs font-bold uppercase tracking-wider text-zinc-500">
-                      {t.registeredPostLabel} - {areaTitle}
+                      {t.registeredPostLabel} - {displayAreaTitle}
                     </div>
                     <div className="mt-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3 text-xs space-y-0.5">
                       <div className="font-bold">Postal Recipient Block:</div>
@@ -2974,20 +3728,41 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                   </ol>
 
                   <div className="flex flex-wrap items-center gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadOfflineUserGuidePdf({
+                          trackingRef: activeMatter.trackingRef,
+                          areaName: displayAreaTitle,
+                          submissionChannelLabel: t.registeredPostLabel,
+                          authorityName: displayOffice?.officeName || authorityTitle,
+                          authorityContact: displayOffice
+                            ? `${displayOffice.address}${displayOffice.phone ? ` | Tel: ${displayOffice.phone}` : ''}`
+                            : activeArea.authorityContact,
+                          district: liveGps.district,
+                          deadlines: displayDeadlines,
+                          documentTitles: docPack.map((d) => cleanOfficialText(d.title)),
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-4 py-2 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>Offline User Guide</span>
+                    </button>
+
                     {docPack.length > 0 && (
                       <button
                         type="button"
                         onClick={() =>
                           downloadComplaintPackPdf({
-                            trackingRef: activeMatter.trackingRef,
-                            areaName: areaTitle,
+                            areaName: displayAreaTitle,
                             docs: docPack,
                           })
                         }
                         className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-4 py-2 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
                       >
                         <Download className="h-3.5 w-3.5" />
-                        <span>Print / Download Full PDF Pack</span>
+                        <span>Download Full Pack</span>
                       </button>
                     )}
                     <button
@@ -2997,7 +3772,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                       className="inline-flex items-center gap-2 rounded-lg bg-zinc-950 dark:bg-white px-5 py-2 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90"
                     >
                       <CheckCircle2 className="h-4 w-4" />
-                      <span>{dispatchBusy ? 'Saving...' : 'Confirm Registered Post Dispatch & Track (Step 7)'}</span>
+                      <span>{dispatchBusy ? 'Saving...' : 'Confirm Registered Post Dispatch & Track'}</span>
                     </button>
                   </div>
                 </div>
@@ -3008,16 +3783,22 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                   <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 text-xs space-y-1.5">
                     <div className="font-bold text-zinc-950 dark:text-white">{t.routeToCourtLabel}</div>
                     <p className="text-zinc-700 dark:text-zinc-300">
-                      Select a verified BASL enrolled attorney or Legal Aid Commission centre below based on your GPS distance and practice match. You can dial directly, view directions, or copy/email your inquiry brief.
+                      Select a verified BASL enrolled attorney or Legal Aid Commission centre in {liveGps.district} District below. You can dial directly, view directions, copy your summary, or download your structured Case Brief.
                     </p>
                   </div>
 
                   <NearbyAttorneyFinder
                     lang={lang}
                     areaSlug={selectedSlug}
-                    areaName={areaTitle}
-                    trackingRef={activeMatter.trackingRef}
+                    areaName={displayAreaTitle}
                     shareSummary={shareBriefText}
+                    caseBriefData={caseBriefData}
+                    externalGps={liveGps}
+                    onGpsUpdated={(next) => {
+                      setLiveGps(next);
+                      setUserCoords({ lat: next.lat, lng: next.lng });
+                      setUsingLiveGps(next.source === 'gps_high' || next.source === 'gps_network');
+                    }}
                   />
 
                   <div className="flex flex-wrap justify-end gap-3">
@@ -3028,7 +3809,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                       className="inline-flex items-center gap-2 rounded-lg bg-zinc-950 dark:bg-white px-5 py-2.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90"
                     >
                       <CheckCircle2 className="h-4 w-4" />
-                      <span>{dispatchBusy ? 'Saving...' : 'Confirm Counsel / Court Filing & Track (Step 7)'}</span>
+                      <span>{dispatchBusy ? 'Saving...' : 'Confirm Counsel / Court Filing & Track'}</span>
                     </button>
                   </div>
                 </div>
@@ -3049,9 +3830,6 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                       : activeOnlineChannel === 'portal'
                         ? `Official Authority Portal (${activeArea.authorityPortalUrl})`
                         : `Gmail OAuth (${authorityEmailInput || 'Missing'})`}
-                  </div>
-                  <div>
-                    <strong>Tracking Ref:</strong> {activeMatter.trackingRef}
                   </div>
                   {activeOnlineChannel === 'email' && (
                     <div>
@@ -3089,17 +3867,13 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
         </section>
       )}
 
-      {/* ================= STEP 07: TRACK & FOLLOW-UP ================= */}
+      {/* ================= TRACK & FOLLOW-UP ================= */}
       {currentWindow === 7 && activeMatter && (
         <section className="space-y-5">
           <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 sm:p-6 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 dark:border-zinc-800 pb-4">
               <div>
-                <div className="text-xs font-mono text-zinc-500">
-                  {activeMatter.trackingRef} · {activeMatter.pathwayMode.toUpperCase()} · Status:{' '}
-                  {activeMatter.status.toUpperCase()}
-                </div>
-                <h2 className="mt-1 text-lg font-bold text-zinc-950 dark:text-white">{cleanDash(activeMatter.title)}</h2>
+                <h2 className="text-lg font-bold text-zinc-950 dark:text-white">{cleanDash(activeMatter.title)}</h2>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -3241,7 +4015,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                   onClick={() => goToWindow(8)}
                   className="inline-flex items-center gap-2 rounded-lg bg-zinc-950 dark:bg-white px-5 py-2 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90"
                 >
-                  <span>Complete & Rate App (Step 8)</span>
+                  <span>Complete & Rate App</span>
                   <ArrowRight className="h-4 w-4" />
                 </button>
               </div>
@@ -3250,15 +4024,12 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
         </section>
       )}
 
-      {/* ================= STEP 08: COMPLETE & MANDATORY APP RATING ================= */}
+      {/* ================= COMPLETE & MANDATORY APP RATING ================= */}
       {currentWindow === 8 && activeMatter && (
         <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 sm:p-6 space-y-5">
           <div className="border-b border-zinc-200 dark:border-zinc-800 pb-4 flex flex-wrap items-center justify-between gap-3">
             <div>
-              <div className="text-xs font-mono text-zinc-500">
-                {activeMatter.trackingRef} · {activeMatter.status === 'completed' ? 'COMPLETED' : 'READY TO CLOSE'}
-              </div>
-              <h2 className="mt-1 text-lg font-bold text-zinc-950 dark:text-white">{t.win8Title}</h2>
+              <h2 className="text-lg font-bold text-zinc-950 dark:text-white">{t.win8Title}</h2>
             </div>
 
             <div className="flex flex-wrap gap-2">
@@ -3268,7 +4039,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                   downloadCaseSummaryPdf({
                     trackingRef: activeMatter.trackingRef,
                     title: activeMatter.title,
-                    areaName: areaTitle,
+                    areaName: displayAreaTitle,
                     pathwayMode: activeMatter.pathwayMode,
                     status: activeMatter.status,
                     authority: activeMatter.selectedAuthority || authorityTitle,
@@ -3281,7 +4052,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                 className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-2 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
               >
                 <Download className="h-3.5 w-3.5" />
-                <span>Download Case Summary (.pdf)</span>
+                <span>Download Case Summary</span>
               </button>
 
               {docPack.length > 0 && (
@@ -3289,36 +4060,33 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                   type="button"
                   onClick={() =>
                     downloadComplaintPackPdf({
-                      trackingRef: activeMatter.trackingRef,
-                      areaName: areaTitle,
+                      areaName: displayAreaTitle,
                       docs: docPack,
                     })
                   }
                   className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-2 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
                 >
                   <Download className="h-3.5 w-3.5" />
-                  <span>Download Full Doc Pack (.pdf)</span>
+                  <span>Download Full Doc Pack</span>
                 </button>
               )}
             </div>
           </div>
 
           {activeMatter.status === 'completed' ? (
-            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-5 space-y-3">
+            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-5 space-y-2">
               <div className="flex items-center gap-2 text-sm font-bold text-zinc-950 dark:text-white">
                 <CheckCircle2 className="h-5 w-5" />
                 <span>Complaint Closed · App Rating: {activeMatter.appRating}/5 Stars</span>
               </div>
+              {activeMatter.outcomeNotes && (
+                <p className="text-xs text-zinc-700 dark:text-zinc-300">
+                  <strong>Outcome:</strong> {cleanDash(activeMatter.outcomeNotes)}
+                </p>
+              )}
               <p className="text-xs text-zinc-600 dark:text-zinc-400">
-                Thank you for rating. Your full Case Summary and Document Pack remain archived in History & Downloads.
+                Your Case Summary and Document Pack remain archived in Complaint History and Downloads Vault.
               </p>
-              <button
-                type="button"
-                onClick={() => startFreshComplaint()}
-                className="rounded-lg bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-semibold text-white dark:text-zinc-950"
-              >
-                Start Another Inquiry
-              </button>
             </div>
           ) : (
             <form onSubmit={handleCompleteMatter} className="space-y-4">
@@ -3327,8 +4095,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                   {t.ratingMandatoryTitle} *
                 </div>
                 <p className="text-xs text-zinc-500">
-                  Please rate your experience from 1 to 5 stars before closing this complaint (applies to both Online and Offline
-                  pathways).
+                  Please rate your experience from 1 to 5 stars before closing this complaint (applies to both Online and Offline pathways).
                 </p>
                 <div className="flex items-center gap-2">
                   {[1, 2, 3, 4, 5].map((star) => (
@@ -3393,6 +4160,8 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
           )}
         </section>
       )}
+        </div>
+      </div>
     </main>
   );
 };

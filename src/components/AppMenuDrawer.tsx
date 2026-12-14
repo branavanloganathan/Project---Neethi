@@ -24,6 +24,7 @@ import { useApp } from '../contexts/AppContext';
 import { useLiveDateTime } from '../lib/datetime';
 import { UI_TEXT, type Lang } from '../lib/i18n';
 import { downloadComplaintPackPdf, downloadOfficialDocumentPdf } from '../lib/pdf';
+import { BILLING_CYCLES, getSubscriptionStatus, SRI_LANKA_DISTRICTS } from '../lib/pricing-and-districts';
 import type { MatterRecord } from './PublicWorkspace';
 
 export type MenuTab =
@@ -42,6 +43,7 @@ interface AppMenuDrawerProps {
   initialTab?: MenuTab;
   onClose: () => void;
   onResumeMatter: (matter: MatterRecord) => void;
+  onMatterDeleted?: (matterId: number) => void;
   onNavigateProSection?: (sectionKey: string) => void;
 }
 
@@ -50,6 +52,7 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
   initialTab = 'general',
   onClose,
   onResumeMatter,
+  onMatterDeleted,
   onNavigateProSection,
 }) => {
   const {
@@ -78,8 +81,11 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
   const [lastName, setLastName] = useState('');
   const [contactPhone, setContactPhone] = useState('');
   const [contactAddress, setContactAddress] = useState('');
+  const [permanentDistrict, setPermanentDistrict] = useState('Colombo');
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
   const [confirmErase, setConfirmErase] = useState(false);
+  const [confirmDeleteMatterId, setConfirmDeleteMatterId] = useState<number | null>(null);
+  const [deletingMatterId, setDeletingMatterId] = useState<number | null>(null);
   const [helpQuery, setHelpQuery] = useState('');
   const [helpReason, setHelpReason] = useState('');
   const [helpSent, setHelpSent] = useState(false);
@@ -94,6 +100,7 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
       setLastName(profile.lastName || '');
       setContactPhone(profile.contactPhone || '');
       setContactAddress(profile.contactAddress || '');
+      setPermanentDistrict(profile.permanentDistrict || 'Colombo');
     }
   }, [profile]);
 
@@ -104,6 +111,20 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
         .catch(() => {});
     }
   }, [open, isAuthenticated, tab, apiFetch]);
+
+  const handleDeleteMatter = async (matterId: number) => {
+    setDeletingMatterId(matterId);
+    try {
+      await apiFetch(`/api/matters/${matterId}`, { method: 'DELETE' });
+      setMatters((prev) => prev.filter((m) => m.id !== matterId));
+      setConfirmDeleteMatterId(null);
+      onMatterDeleted?.(matterId);
+    } catch {
+      // ignore
+    } finally {
+      setDeletingMatterId(null);
+    }
+  };
 
   if (!open) return null;
 
@@ -119,11 +140,12 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
           displayName: `${firstName.trim()} ${lastName.trim()}`.trim(),
           contactPhone: contactPhone.trim(),
           contactAddress: contactAddress.trim(),
+          permanentDistrict,
           preferredLang: lang,
         }),
       });
       await refreshProfile();
-      setSaveMsg('Profile updated successfully.');
+      setSaveMsg('Profile and district GPS fallback updated successfully.');
     } catch (err: unknown) {
       setSaveMsg(err instanceof Error ? err.message : 'Update failed.');
     }
@@ -394,6 +416,20 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
                       className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs"
                     />
                   </div>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">{t.districtLabel}</label>
+                    <select
+                      value={permanentDistrict}
+                      onChange={(e) => setPermanentDistrict(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs"
+                    >
+                      {SRI_LANKA_DISTRICTS.map((d) => (
+                        <option key={d.nameEn} value={d.nameEn}>
+                          {lang === 'si' ? `${d.nameSi} (${d.nameEn})` : lang === 'ta' ? `${d.nameTa} (${d.nameEn})` : `${d.nameEn} - ${d.province} Province`}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                   <div className="flex items-center justify-between pt-2 border-t border-zinc-200 dark:border-zinc-800">
                     <div>
                       <div className="text-xs font-semibold flex items-center gap-1.5">
@@ -425,37 +461,90 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
 
             {tab === 'history' && (
               <div className="space-y-3">
-                <h3 className="text-sm font-bold">{t.menuHistory}</h3>
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold">{t.menuHistory}</h3>
+                  <span className="text-[11px] font-mono text-zinc-500">
+                    {matters.length} {matters.length === 1 ? 'record' : 'records'}
+                  </span>
+                </div>
                 {matters.length === 0 ? (
-                  <p className="text-xs text-zinc-500">No complaints recorded yet. Start in Step 1.</p>
+                  <p className="text-xs text-zinc-500">No active or past complaints recorded yet. Begin under Ask Your Question.</p>
                 ) : (
-                  matters.map((m) => (
-                    <div
-                      key={m.id}
-                      className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-3.5 flex items-center justify-between gap-3"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-[11px] font-mono text-zinc-500">
-                          {m.trackingRef} · Step 0{m.activeWindow || 2} · {m.status.toUpperCase()}
-                        </div>
-                        <div className="text-xs font-bold truncate mt-0.5">{m.title}</div>
-                        <div className="text-[11px] text-zinc-500">
-                          {m.pathwayMode === 'offline' ? 'Offline Pathway' : 'Online Pathway'}
-                          {m.appRating ? ` · Rated ${m.appRating}/5` : ''}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onResumeMatter(m);
-                          onClose();
-                        }}
-                        className="rounded-lg bg-zinc-950 dark:bg-white px-3 py-1.5 text-[11px] font-semibold text-white dark:text-zinc-950 shrink-0"
+                  matters.map((m) => {
+                    const isCompleted = m.status === 'completed' || m.status === 'info_completed';
+                    return (
+                      <div
+                        key={m.id}
+                        className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-3.5 space-y-2.5"
                       >
-                        Resume
-                      </button>
-                    </div>
-                  ))
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[11px] font-mono text-zinc-500">
+                              {m.trackingRef} - {m.status.replace(/_/g, ' ').toUpperCase()}
+                            </div>
+                            <div className="text-xs font-bold truncate mt-0.5">{m.title}</div>
+                            <div className="text-[11px] text-zinc-500 mt-0.5">
+                              {m.pathwayMode === 'offline' ? 'Offline Pathway' : 'Online Pathway'}
+                              {m.appRating ? ` - Rated ${m.appRating}/5` : ''}
+                              {m.updatedAt ? ` - Updated ${String(m.updatedAt).slice(0, 10)}` : ''}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onResumeMatter(m);
+                                onClose();
+                              }}
+                              className={`rounded-lg px-3 py-1.5 text-[11px] font-semibold ${
+                                isCompleted
+                                  ? 'border border-zinc-300 dark:border-zinc-700 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-900'
+                                  : 'bg-zinc-950 dark:bg-white text-white dark:text-zinc-950'
+                              }`}
+                            >
+                              {isCompleted ? t.reviewBtn : t.resumeBtn}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setConfirmDeleteMatterId(confirmDeleteMatterId === m.id ? null : m.id)
+                              }
+                              aria-label={`${t.deleteBtn} ${m.title}`}
+                              className="inline-flex items-center gap-1 rounded-lg border border-red-300 dark:border-red-800 px-2.5 py-1.5 text-[11px] font-semibold text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/30"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              <span>{t.deleteBtn}</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {confirmDeleteMatterId === m.id && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 px-3 py-2 text-[11px]">
+                            <span className="text-red-800 dark:text-red-200">
+                              Permanently delete this complaint record?
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={deletingMatterId === m.id}
+                                onClick={() => handleDeleteMatter(m.id)}
+                                className="rounded bg-red-600 px-2.5 py-1 font-semibold text-white disabled:opacity-50"
+                              >
+                                {deletingMatterId === m.id ? 'Deleting...' : 'Confirm Delete'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteMatterId(null)}
+                                className="rounded border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 font-semibold"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
                 )}
               </div>
             )}
@@ -465,7 +554,7 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
                 <h3 className="text-sm font-bold">{t.menuDownloads}</h3>
                 {matters.filter((m) => m.documentUnlocked || (m.docPackJson && m.docPackJson.length > 0)).length === 0 ? (
                   <p className="text-xs text-zinc-500">
-                    Unlocked official PDF documents appear here after completing Step 4 for a complaint.
+                    Unlocked official documents appear here after generating a complaint document pack.
                   </p>
                 ) : (
                   matters
@@ -486,22 +575,23 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
                         <div key={m.id} className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-3.5 space-y-2">
                           <div className="flex items-center justify-between gap-2">
                             <div>
-                              <div className="text-[11px] font-mono text-zinc-500">{m.trackingRef}</div>
                               <div className="text-xs font-bold">{m.title}</div>
+                              <div className="text-[11px] text-zinc-500 capitalize">
+                                {m.areaSlug.replace(/-/g, ' ')}
+                              </div>
                             </div>
                             <button
                               type="button"
                               onClick={() =>
                                 downloadComplaintPackPdf({
-                                  trackingRef: m.trackingRef,
-                                  areaName: m.areaSlug,
+                                  areaName: m.areaSlug.replace(/-/g, ' '),
                                   docs,
                                 })
                               }
                               className="inline-flex items-center gap-1 rounded-lg bg-zinc-950 dark:bg-white px-3 py-1.5 text-[11px] font-semibold text-white dark:text-zinc-950"
                             >
                               <Download className="h-3.5 w-3.5" />
-                              <span>Full Pack (.pdf)</span>
+                              <span>Full Pack</span>
                             </button>
                           </div>
                           <div className="flex flex-wrap gap-1.5">
@@ -511,16 +601,15 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
                                 type="button"
                                 onClick={() =>
                                   downloadOfficialDocumentPdf({
-                                    fileName: `${m.trackingRef}-${d.id}.pdf`,
+                                    fileName: `${d.id}-official-document.pdf`,
                                     heading: d.title,
-                                    subHeading: `${m.areaSlug} - Ref: ${m.trackingRef}`,
-                                    refCode: m.trackingRef,
+                                    subHeading: `${m.areaSlug.replace(/-/g, ' ')} - Formal Submission`,
                                     content: d.content,
                                   })
                                 }
                                 className="rounded border border-zinc-300 dark:border-zinc-700 px-2 py-1 text-[11px] hover:bg-zinc-100 dark:hover:bg-zinc-800"
                               >
-                                {d.title} (.pdf)
+                                {d.title}
                               </button>
                             ))}
                           </div>
@@ -531,19 +620,37 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
               </div>
             )}
 
-            {tab === 'tokens' && (
+            {tab === 'tokens' && (() => {
+              const subStatus = getSubscriptionStatus(profile || {});
+              return (
               <div className="space-y-4">
                 <h3 className="text-sm font-bold">{t.menuTokens}</h3>
                 <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-4 space-y-2">
                   <div className="text-xs text-zinc-500">Public Tier Legal Inquiries</div>
                   <div className="text-lg font-bold">Unlimited - Free for Common Public Good</div>
-                  <div className="text-xs text-zinc-500">
-                    Premium Status:{' '}
-                    <span className="font-semibold uppercase text-zinc-900 dark:text-white">
-                      {profile?.subscriptionTier === 'premium'
-                        ? `${profile.premiumPlan || 'monthly'} plan active`
-                        : 'Public Tier'}
-                    </span>
+                  <div className="border-t border-zinc-200 dark:border-zinc-800 pt-2 space-y-1 text-xs">
+                    <div>
+                      Subscription Status:{' '}
+                      <span className="font-mono font-semibold text-zinc-950 dark:text-white">
+                        {subStatus.isExpired
+                          ? `Expired (${subStatus.expiresAtIso?.slice(0, 10) || ''})`
+                          : subStatus.isEntitled
+                            ? `Active - ${BILLING_CYCLES[subStatus.cycle].labelEn}`
+                            : 'Public Tier'}
+                      </span>
+                    </div>
+                    {subStatus.hasAnyModule && (
+                      <>
+                        <div className="text-zinc-500 font-mono tabular-nums">
+                          Desks: {subStatus.activeDesks.length ? subStatus.activeDesks.join(', ') : 'None'} | Add-ons: {subStatus.activeAddons.length ? subStatus.activeAddons.join(', ') : 'None'}
+                        </div>
+                        {subStatus.expiresAtIso && (
+                          <div className="text-zinc-500 font-mono tabular-nums">
+                            Expires: {subStatus.expiresAtIso.slice(0, 10)} ({subStatus.daysRemaining !== null ? `${Math.max(subStatus.daysRemaining, 0)} day(s) remaining` : ''})
+                          </div>
+                        )}
+                      </>
+                    )}
                   </div>
                 </div>
                 <div className="space-y-2">
@@ -572,7 +679,8 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
                   )}
                 </div>
               </div>
-            )}
+              );
+            })()}
 
             {tab === 'notifications' && (
               <div className="space-y-3">

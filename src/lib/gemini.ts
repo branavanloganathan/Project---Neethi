@@ -12,7 +12,6 @@ export const ai = new GoogleGenAI({
 
 const MODEL_NAME = 'gemini-4-hydrogen';
 const FAST_MODEL_NAME = 'gemini-3.5-flash-lite';
-const FALLBACK_MODEL_NAME = 'gemini-3.5-flash-lite';
 
 function languageLabel(lang: string): string {
   if (lang === 'si') return 'Sinhala (සිංහල)';
@@ -45,7 +44,7 @@ function formatGeminiError(err: unknown): Error {
       'AI request quota temporarily exceeded. Please wait a moment and retry, or select a billing-enabled API key in Settings > Secrets.'
     );
   }
-  if (raw.includes('503') || raw.includes('UNAVAILABLE')) {
+  if (raw.includes('503') || raw.includes('UNAVAILABLE') || raw.includes('DEADLINE_EXCEEDED') || raw.includes('timed out')) {
     return new Error('The AI legal model is temporarily busy. Please retry in a few seconds.');
   }
   try {
@@ -63,8 +62,53 @@ function isRetryableGeminiError(err: unknown): boolean {
     msg.includes('503') ||
     msg.includes('UNAVAILABLE') ||
     msg.includes('429') ||
-    msg.includes('RESOURCE_EXHAUSTED')
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('500') ||
+    msg.includes('INTERNAL') ||
+    msg.includes('DEADLINE_EXCEEDED') ||
+    msg.includes('ECONNRESET') ||
+    msg.includes('ETIMEDOUT') ||
+    msg.includes('fetch failed')
   );
+}
+
+function adaptParamsForModel(
+  params: GenerateContentParameters,
+  targetModel: string
+): GenerateContentParameters {
+  const nextConfig = { ...(params.config || {}) };
+  const currentLevel = nextConfig.thinkingConfig?.thinkingLevel;
+  if (targetModel === MODEL_NAME) {
+    // gemini-4-hydrogen rejects ThinkingLevel.MINIMAL (400) and defaults to HIGH if omitted.
+    const safeLevel =
+      !currentLevel || currentLevel === ThinkingLevel.MINIMAL ? ThinkingLevel.LOW : currentLevel;
+    nextConfig.thinkingConfig = { ...(nextConfig.thinkingConfig || {}), thinkingLevel: safeLevel };
+  } else if (targetModel === FAST_MODEL_NAME) {
+    const safeLevel = currentLevel || ThinkingLevel.MINIMAL;
+    nextConfig.thinkingConfig = { ...(nextConfig.thinkingConfig || {}), thinkingLevel: safeLevel };
+  }
+  return {
+    ...params,
+    model: targetModel,
+    config: nextConfig,
+  };
+}
+
+async function generateWithTimeout(
+  params: GenerateContentParameters,
+  timeoutMs = 22_000
+): Promise<GenerateContentResponse> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      ai.models.generateContent(params),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('DEADLINE_EXCEEDED: AI model request timed out')), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function callGeminiWithRetry(
@@ -73,30 +117,41 @@ async function callGeminiWithRetry(
   if (!process.env.GEMINI_API_KEY) {
     throw new Error('Gemini API key is not configured on the server.');
   }
-  const delays = [800, 1800];
+  const primaryModel = typeof params.model === 'string' && params.model ? params.model : FAST_MODEL_NAME;
+  const alternateModel = primaryModel === FAST_MODEL_NAME ? MODEL_NAME : FAST_MODEL_NAME;
+  const primaryDelays = [500, 1200];
   let lastError: unknown;
-  for (let attempt = 0; attempt <= delays.length; attempt++) {
+
+  for (let attempt = 0; attempt <= primaryDelays.length; attempt++) {
     try {
-      return await ai.models.generateContent(params);
+      return await generateWithTimeout(adaptParamsForModel(params, primaryModel), 22_000);
     } catch (err) {
       lastError = err;
-      if (isRetryableGeminiError(err) && attempt < delays.length) {
-        await new Promise((r) => setTimeout(r, delays[attempt]));
+      if (isRetryableGeminiError(err) && attempt < primaryDelays.length) {
+        const jitter = Math.floor(Math.random() * 200);
+        await new Promise((r) => setTimeout(r, primaryDelays[attempt] + jitter));
         continue;
       }
       break;
     }
   }
-  if (isRetryableGeminiError(lastError) && params.model !== FALLBACK_MODEL_NAME) {
-    try {
-      return await ai.models.generateContent({
-        ...params,
-        model: FALLBACK_MODEL_NAME,
-      });
-    } catch (fallbackErr) {
-      throw formatGeminiError(fallbackErr);
+
+  if (isRetryableGeminiError(lastError)) {
+    const altDelays = [800];
+    for (let attempt = 0; attempt <= altDelays.length; attempt++) {
+      try {
+        return await generateWithTimeout(adaptParamsForModel(params, alternateModel), 25_000);
+      } catch (altErr) {
+        lastError = altErr;
+        if (isRetryableGeminiError(altErr) && attempt < altDelays.length) {
+          await new Promise((r) => setTimeout(r, altDelays[attempt]));
+          continue;
+        }
+        break;
+      }
     }
   }
+
   throw formatGeminiError(lastError);
 }
 
@@ -143,6 +198,13 @@ export async function askSecondBrain(params: {
     supportsMonetaryClaim: boolean;
   }>;
   retrievedLaws: Array<{ title: string; actNumber: string; summary: string; dateChecked: string }>;
+  retrievedProvisions?: Array<{
+    actNumber: string;
+    provisionNumber: string;
+    title: string;
+    text: string;
+    effectiveFrom: string;
+  }>;
   retrievedCases: Array<{ citation: string; caseName: string; held: string; dateChecked: string }>;
   rightsMapContext: {
     summary: string;
@@ -162,25 +224,34 @@ export async function askSecondBrain(params: {
         .join('\n')}`
     : '';
 
+  const provisionsSection = params.retrievedProvisions?.length
+    ? `\nVERIFIED STATUTORY PROVISIONS:\n${params.retrievedProvisions
+        .map((p) => `- ${p.actNumber} | ${p.provisionNumber}: ${p.title} - ${p.text} [Effective: ${p.effectiveFrom}]`)
+        .join('\n')}`
+    : '';
+
   const systemInstruction = `You are a fast, accurate Sri Lankan Legal Information Assistant.
 RULES:
-1. Respond ENTIRELY in ${targetLang}.
+1. Respond ENTIRELY in ${targetLang}. EVERY narrative field (title, whatHappened, yourRights, remedies[], recommendedOutcomeSummary, deadlines, recommendedAuthority, citations[].reference, citations[].relevance, disclaimer) MUST be written in ${targetLang} script/language ONLY. NEVER use Devanagari/Hindi characters. When Sinhala or Tamil is requested, write legal prose and statute titles in Sinhala or Tamil while preserving exact Act numbers, Article numbers, and Section numbers (e.g., "1978 ආණ්ඩුක්‍රම ව්‍යවස්ථාව - 12(1), 13(1), 14(1)(h), 17, 126 වගන්ති" or "1978 அரசியலமைப்பு - உறுப்புரைகள் 12(1), 13(1), 14(1)(h), 17, 126").
 2. Classify the user's question into the single best matching "detectedAreaSlug" from VALID SRI LANKAN LEGAL AREA SLUGS.
-3. Follow "Source or Silence": ONLY cite statutes and case citations from the VERIFIED CORPUS below.
-4. Set "requiresCourtDirectly" = true ONLY when the issue strictly requires Court filing without an administrative complaint (e.g., Arrest/Bail, Supreme Court Fundamental Rights Art. 126, Divorce/PDVA/Maintenance, Land Title/Partition/Eviction, Urgent District Court Injunction).
-5. Set "involvesMonetaryClaim" = true when compensation, refund, unpaid salary/gratuity, loan/cheque recovery, or property damages apply.
-6. Provide concise, plain, accurate guidance and state clearly in disclaimer: "Legal information, not legal advice".
-7. NEVER use em-dash "—"; always use hyphen "-".`;
+3. Follow "Source or Silence": ONLY cite Sri Lankan statutes, exact Articles/Sections, and case citations grounded in VERIFIED STATUTES, VERIFIED STATUTORY PROVISIONS, VERIFIED CASES, or DEFAULT AREA CONTEXT Statutes below. NEVER leave whatHappened, yourRights, remedies, or citations empty.
+4. In "yourRights", explicitly cite exact applicable Articles/Sections from Sri Lankan statutes (e.g., Constitution Articles 11, 12(1), 13(1), 14(1)(h), 17, 126; Code of Criminal Procedure Act No. 15 of 1979 ss.32, 36, 37, 109, 115; Motor Traffic Act Cap. 203 ss.135, 162; Consumer Affairs Authority Act No. 9 of 2003 s.13; Industrial Disputes Act s.31B; Prescription Ordinance; Bail Act No. 30 of 1996).
+5. In "remedies", provide 2 to 4 actionable concrete remedies in ${targetLang}. In "citations", provide 1 to 4 verified statutory/case citations with exact provision numbers and checkedDate.
+6. Set "requiresCourtDirectly" = true ONLY when the issue strictly requires Court filing without an administrative complaint (e.g., Arrest/Bail, Supreme Court Fundamental Rights Art. 126, Divorce/PDVA/Maintenance, Land Title/Partition/Eviction, Urgent District Court Injunction).
+7. Set "involvesMonetaryClaim" = true when compensation, refund, unpaid salary/gratuity, loan/cheque recovery, or property damages apply.
+8. State clearly in disclaimer (in ${targetLang}): "Legal information, not legal advice".
+9. NEVER use em-dash "—"; always use hyphen "-".`;
 
   const corpusText = `${areaDirectory}
 DEFAULT AREA CONTEXT (${params.areaTitle || 'General'}):
 Summary: ${params.rightsMapContext.summary}
 Primary Authority: ${params.rightsMapContext.authorityName} (${params.rightsMapContext.authorityContact})
 Deadline Rule: ${params.rightsMapContext.deadlineRule}
-Statutes: ${params.rightsMapContext.statutes.join('; ')}
+Statutes & Exact Provisions: ${params.rightsMapContext.statutes.join('; ')}
 
 VERIFIED STATUTES:
 ${params.retrievedLaws.map((l) => `- ${l.actNumber}: ${l.title} - ${l.summary} [Checked: ${l.dateChecked}]`).join('\n')}
+${provisionsSection}
 
 VERIFIED CASES:
 ${params.retrievedCases.map((c) => `- ${c.caseName} (${c.citation}) - Held: ${c.held} [Checked: ${c.dateChecked}]`).join('\n')}
@@ -196,62 +267,59 @@ ${params.retrievedCases.map((c) => `- ${c.caseName} (${c.citation}) - Held: ${c.
     });
   }
 
-  const response = await callGeminiWithRetry({
-    model: FAST_MODEL_NAME,
-    contents: contents.length === 1 ? contents[0].text! : { parts: contents },
-    config: {
-      systemInstruction,
-      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          detectedAreaSlug: { type: Type.STRING },
-          requiresCourtDirectly: { type: Type.BOOLEAN },
-          involvesMonetaryClaim: { type: Type.BOOLEAN },
-          title: { type: Type.STRING },
-          whatHappened: { type: Type.STRING },
-          yourRights: { type: Type.STRING },
-          remedies: { type: Type.ARRAY, items: { type: Type.STRING } },
-          recommendedOutcomeSummary: { type: Type.STRING },
-          deadlines: { type: Type.STRING },
-          recommendedRoute: { type: Type.STRING },
-          recommendedAuthority: { type: Type.STRING },
-          citations: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                reference: { type: Type.STRING },
-                relevance: { type: Type.STRING },
-                checkedDate: { type: Type.STRING },
-              },
+  const requestConfig = {
+    systemInstruction,
+    thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+    responseMimeType: 'application/json',
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        detectedAreaSlug: { type: Type.STRING },
+        requiresCourtDirectly: { type: Type.BOOLEAN },
+        involvesMonetaryClaim: { type: Type.BOOLEAN },
+        title: { type: Type.STRING },
+        whatHappened: { type: Type.STRING },
+        yourRights: { type: Type.STRING },
+        remedies: { type: Type.ARRAY, items: { type: Type.STRING } },
+        recommendedOutcomeSummary: { type: Type.STRING },
+        deadlines: { type: Type.STRING },
+        recommendedRoute: { type: Type.STRING },
+        recommendedAuthority: { type: Type.STRING },
+        citations: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              reference: { type: Type.STRING },
+              relevance: { type: Type.STRING },
+              checkedDate: { type: Type.STRING },
             },
+            required: ['reference', 'relevance', 'checkedDate'],
           },
-          sourceVerified: { type: Type.BOOLEAN },
-          disclaimer: { type: Type.STRING },
         },
-        required: [
-          'detectedAreaSlug',
-          'requiresCourtDirectly',
-          'involvesMonetaryClaim',
-          'title',
-          'whatHappened',
-          'yourRights',
-          'remedies',
-          'recommendedOutcomeSummary',
-          'deadlines',
-          'recommendedRoute',
-          'recommendedAuthority',
-          'citations',
-          'sourceVerified',
-          'disclaimer',
-        ],
+        sourceVerified: { type: Type.BOOLEAN },
+        disclaimer: { type: Type.STRING },
       },
+      required: [
+        'detectedAreaSlug',
+        'requiresCourtDirectly',
+        'involvesMonetaryClaim',
+        'title',
+        'whatHappened',
+        'yourRights',
+        'remedies',
+        'recommendedOutcomeSummary',
+        'deadlines',
+        'recommendedRoute',
+        'recommendedAuthority',
+        'citations',
+        'sourceVerified',
+        'disclaimer',
+      ],
     },
-  });
+  };
 
-  const parsed = safeParseJsonObject<{
+  type RawAskParsed = {
     detectedAreaSlug?: string;
     requiresCourtDirectly?: boolean;
     involvesMonetaryClaim?: boolean;
@@ -266,28 +334,76 @@ ${params.retrievedCases.map((c) => `- ${c.caseName} (${c.citation}) - Held: ${c.
     citations?: Array<{ reference?: string; relevance?: string; checkedDate?: string }>;
     sourceVerified?: boolean;
     disclaimer?: string;
-  }>(response.text);
+  };
+
+  const formattedContents = contents.length === 1 ? contents[0].text! : { parts: contents };
+  let response = await callGeminiWithRetry({
+    model: FAST_MODEL_NAME,
+    contents: formattedContents,
+    config: requestConfig,
+  });
+
+  let parsed = safeParseJsonObject<RawAskParsed>(response.text);
+  const hasCoreContent =
+    Boolean(parsed.whatHappened?.trim()) &&
+    Boolean(parsed.yourRights?.trim()) &&
+    Array.isArray(parsed.remedies) &&
+    parsed.remedies.filter(Boolean).length > 0;
+
+  if (!hasCoreContent) {
+    response = await callGeminiWithRetry({
+      model: MODEL_NAME,
+      contents: formattedContents,
+      config: {
+        ...requestConfig,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
+    });
+    parsed = safeParseJsonObject<RawAskParsed>(response.text);
+  }
+
+  const finalWhatHappened = sanitizeAiText(parsed.whatHappened || '');
+  const finalYourRights = sanitizeAiText(parsed.yourRights || '');
+  const finalRemedies = Array.isArray(parsed.remedies)
+    ? parsed.remedies.map((r) => sanitizeAiText(r)).filter(Boolean)
+    : [];
+
+  if (!finalWhatHappened || !finalYourRights || finalRemedies.length === 0) {
+    throw new Error('Legal analysis could not be generated completely. Please retry in a few seconds.');
+  }
+
+  let finalCitations = Array.isArray(parsed.citations)
+    ? parsed.citations
+        .map((c) => ({
+          reference: sanitizeAiText(c.reference || ''),
+          relevance: sanitizeAiText(c.relevance || ''),
+          checkedDate: sanitizeAiText(c.checkedDate || '2026-12-08') || '2026-12-08',
+        }))
+        .filter((c) => Boolean(c.reference))
+    : [];
+
+  if (finalCitations.length === 0 && params.rightsMapContext.statutes.length > 0) {
+    finalCitations = params.rightsMapContext.statutes.slice(0, 3).map((s) => ({
+      reference: sanitizeAiText(s),
+      relevance: sanitizeAiText(params.rightsMapContext.summary || 'Verified applicable Sri Lankan statutory framework.'),
+      checkedDate: '2026-12-08',
+    }));
+  }
 
   return {
     detectedAreaSlug: sanitizeAiText(parsed.detectedAreaSlug || ''),
     requiresCourtDirectly: Boolean(parsed.requiresCourtDirectly),
     involvesMonetaryClaim: Boolean(parsed.involvesMonetaryClaim),
     title: sanitizeAiText(parsed.title || params.areaTitle || 'Legal Analysis'),
-    whatHappened: sanitizeAiText(parsed.whatHappened || ''),
-    yourRights: sanitizeAiText(parsed.yourRights || ''),
-    remedies: Array.isArray(parsed.remedies) ? parsed.remedies.filter(Boolean).map(sanitizeAiText) : [],
+    whatHappened: finalWhatHappened,
+    yourRights: finalYourRights,
+    remedies: finalRemedies,
     recommendedOutcomeSummary: sanitizeAiText(parsed.recommendedOutcomeSummary || ''),
     deadlines: sanitizeAiText(parsed.deadlines || params.rightsMapContext.deadlineRule),
     recommendedRoute: sanitizeAiText(parsed.recommendedRoute || 'authority'),
     recommendedAuthority: sanitizeAiText(parsed.recommendedAuthority || params.rightsMapContext.authorityName),
-    citations: Array.isArray(parsed.citations)
-      ? parsed.citations.map((c) => ({
-          reference: sanitizeAiText(c.reference || ''),
-          relevance: sanitizeAiText(c.relevance || ''),
-          checkedDate: sanitizeAiText(c.checkedDate || ''),
-        }))
-      : [],
-    sourceVerified: Boolean(parsed.sourceVerified),
+    citations: finalCitations,
+    sourceVerified: Boolean(parsed.sourceVerified ?? finalCitations.length > 0),
     disclaimer: sanitizeAiText(parsed.disclaimer || 'Legal information, not legal advice.'),
   };
 }
@@ -610,10 +726,11 @@ export async function translateLegalText(params: {
     : '';
 
   const response = await callGeminiWithRetry({
-    model: MODEL_NAME,
+    model: FAST_MODEL_NAME,
     contents: `Translate this Sri Lankan legal ${params.mode} from ${src} to ${dst}.${glossaryPrompt}\n\nSOURCE TEXT:\n${params.text}`,
     config: {
       systemInstruction: `Provide both a Formal Sri Lankan Court Register translation preserving official headings/numbering/signatures AND a concise Plain Explanation in ${dst}. ${STRICT_STYLE_RULES}`,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
@@ -768,10 +885,11 @@ export async function explainLegalDictionaryTerm(params: {
 }) {
   const targetLang = languageLabel(params.language);
   const response = await callGeminiWithRetry({
-    model: MODEL_NAME,
+    model: FAST_MODEL_NAME,
     contents: `Define and explain the Sri Lankan / Roman-Dutch / Comparative legal term or Latin maxim "${params.term}" across English, Sinhala, and Tamil, with statutory context and usage example. Primary explanation language: ${targetLang}.`,
     config: {
       systemInstruction: `Return structured JSON with trilingual terms, category, definition, usage example, and statutory reference. NEVER use em-dash "—"; always use "-".`,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
@@ -801,4 +919,280 @@ export async function explainLegalDictionaryTerm(params: {
     example: sanitizeAiText(parsed.example || ''),
     statutoryRef: sanitizeAiText(parsed.statutoryRef || 'Sri Lankan Common & Statutory Law'),
   };
+}
+
+export interface TranslatablePublicSectionsPayload {
+  areaName: string;
+  title: string;
+  whatHappened: string;
+  yourRights: string;
+  remedies: string[];
+  citations: Array<{ reference: string; relevance: string; checkedDate: string }>;
+  recommendedAuthority: string;
+  deadlines: string;
+  pathwayCompatibility: string;
+  recommendedOutcomeSummary: string;
+  precedents: Array<{
+    id: string;
+    title: string;
+    claimPeriod: string;
+    awardedOutcome: string;
+    wrongdoerConsequences: string;
+  }>;
+}
+
+function isTranslatedScriptClean(lang: string, sample: string): boolean {
+  if (!sample.trim()) return false;
+  if (lang === 'si') {
+    // Allow Sinhala (\u0D80-\u0DFF), reject Tamil (\u0B80-\u0BFF) and any other Indic script (Devanagari/Bengali/etc.)
+    if (/[\u0900-\u0D7F]/.test(sample)) return false;
+    return /[\u0D80-\u0DFF]/.test(sample);
+  }
+  if (lang === 'ta') {
+    // Allow Tamil (\u0B80-\u0BFF), reject Sinhala and any other Indic script (Devanagari/Bengali/etc.)
+    if (/[\u0900-\u0B7F\u0C00-\u0DFF]/.test(sample)) return false;
+    return /[\u0B80-\u0BFF]/.test(sample);
+  }
+  return !/[\u0900-\u0DFF]/.test(sample);
+}
+
+export async function translatePublicSections(params: {
+  targetLanguage: string;
+  payload: TranslatablePublicSectionsPayload;
+}): Promise<TranslatablePublicSectionsPayload> {
+  const targetLang = languageLabel(params.targetLanguage);
+  const promptText = `Translate EVERY text field inside the JSON object below into ${targetLang}.
+STRICT RULES:
+1. Preserve exact statute Act numbers, Article/Section numbers (e.g., s.13, Art. 12(1), Art. 126, No. 9 of 2003), dates, monetary figures (LKR), and precedent IDs cleanly while translating ALL surrounding prose, headings, statute titles inside citations[].reference, citations[].relevance, remedies, authority names, deadlines, pathway compatibility notes, and precedent descriptions strictly into natural, accurate ${targetLang}.
+2. When translating to Sinhala (සිංහල), use ONLY pure Sinhala Unicode script plus Latin numerals/section numbers where needed; NEVER output Hindi/Devanagari, Bengali, Telugu, or Tamil characters.
+3. When translating to Tamil (தமிழ்), use ONLY pure Tamil Unicode script plus Latin numerals/section numbers where needed; NEVER output Sinhala, Bengali, Telugu, or Hindi/Devanagari characters.
+4. When translating to English, translate every Sinhala/Tamil field completely into natural formal Sri Lankan legal English.
+
+INPUT JSON:
+${JSON.stringify(params.payload)}`;
+
+  const requestConfig = {
+    systemInstruction: `You are a professional trilingual (English / Sinhala / Tamil) Sri Lankan legal translator. Output valid JSON matching the exact input schema in ${targetLang}. NEVER leave untranslated English explanations when Sinhala or Tamil is requested, and NEVER mix Devanagari script. NEVER use em-dash "—"; always use "-". Do NOT mention any app or AI platform.`,
+    thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+    responseMimeType: 'application/json',
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        areaName: { type: Type.STRING },
+        title: { type: Type.STRING },
+        whatHappened: { type: Type.STRING },
+        yourRights: { type: Type.STRING },
+        remedies: { type: Type.ARRAY, items: { type: Type.STRING } },
+        citations: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              reference: { type: Type.STRING },
+              relevance: { type: Type.STRING },
+              checkedDate: { type: Type.STRING },
+            },
+            required: ['reference', 'relevance', 'checkedDate'],
+          },
+        },
+        recommendedAuthority: { type: Type.STRING },
+        deadlines: { type: Type.STRING },
+        pathwayCompatibility: { type: Type.STRING },
+        recommendedOutcomeSummary: { type: Type.STRING },
+        precedents: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              title: { type: Type.STRING },
+              claimPeriod: { type: Type.STRING },
+              awardedOutcome: { type: Type.STRING },
+              wrongdoerConsequences: { type: Type.STRING },
+            },
+            required: ['id', 'title', 'claimPeriod', 'awardedOutcome', 'wrongdoerConsequences'],
+          },
+        },
+      },
+      required: [
+        'areaName',
+        'title',
+        'whatHappened',
+        'yourRights',
+        'remedies',
+        'citations',
+        'recommendedAuthority',
+        'deadlines',
+        'pathwayCompatibility',
+        'recommendedOutcomeSummary',
+        'precedents',
+      ],
+    },
+  };
+
+  let response = await callGeminiWithRetry({
+    model: FAST_MODEL_NAME,
+    contents: promptText,
+    config: requestConfig,
+  });
+
+  let parsed = safeParseJsonObject<Partial<TranslatablePublicSectionsPayload>>(response.text);
+  const checkSample = [
+    parsed.areaName || '',
+    parsed.title || '',
+    parsed.whatHappened || '',
+    parsed.yourRights || '',
+    ...(parsed.remedies || []),
+    ...(parsed.citations || []).map((c) => `${c.reference || ''} ${c.relevance || ''}`),
+    parsed.recommendedAuthority || '',
+    parsed.deadlines || '',
+    parsed.pathwayCompatibility || '',
+    parsed.recommendedOutcomeSummary || '',
+  ].join('\n');
+  if (!isTranslatedScriptClean(params.targetLanguage, checkSample)) {
+    response = await callGeminiWithRetry({
+      model: MODEL_NAME,
+      contents: promptText,
+      config: {
+        ...requestConfig,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
+    });
+    parsed = safeParseJsonObject<Partial<TranslatablePublicSectionsPayload>>(response.text);
+  }
+
+  return {
+    areaName: sanitizeAiText(parsed.areaName || params.payload.areaName),
+    title: sanitizeAiText(parsed.title || params.payload.title),
+    whatHappened: sanitizeAiText(parsed.whatHappened || params.payload.whatHappened),
+    yourRights: sanitizeAiText(parsed.yourRights || params.payload.yourRights),
+    remedies: Array.isArray(parsed.remedies) && parsed.remedies.length
+      ? parsed.remedies.map(sanitizeAiText)
+      : params.payload.remedies,
+    citations: Array.isArray(parsed.citations) && parsed.citations.length
+      ? parsed.citations.map((c, idx) => ({
+          reference: sanitizeAiText(c.reference || params.payload.citations[idx]?.reference || ''),
+          relevance: sanitizeAiText(c.relevance || params.payload.citations[idx]?.relevance || ''),
+          checkedDate: sanitizeAiText(c.checkedDate || params.payload.citations[idx]?.checkedDate || ''),
+        }))
+      : params.payload.citations,
+    recommendedAuthority: sanitizeAiText(
+      parsed.recommendedAuthority || params.payload.recommendedAuthority
+    ),
+    deadlines: sanitizeAiText(parsed.deadlines || params.payload.deadlines),
+    pathwayCompatibility: sanitizeAiText(
+      parsed.pathwayCompatibility || params.payload.pathwayCompatibility
+    ),
+    recommendedOutcomeSummary: sanitizeAiText(
+      parsed.recommendedOutcomeSummary || params.payload.recommendedOutcomeSummary
+    ),
+    precedents: Array.isArray(parsed.precedents) && parsed.precedents.length
+      ? parsed.precedents.map((p, idx) => ({
+          id: p.id || params.payload.precedents[idx]?.id || `prec-${idx}`,
+          title: sanitizeAiText(p.title || params.payload.precedents[idx]?.title || ''),
+          claimPeriod: sanitizeAiText(p.claimPeriod || params.payload.precedents[idx]?.claimPeriod || ''),
+          awardedOutcome: sanitizeAiText(
+            p.awardedOutcome || params.payload.precedents[idx]?.awardedOutcome || ''
+          ),
+          wrongdoerConsequences: sanitizeAiText(
+            p.wrongdoerConsequences || params.payload.precedents[idx]?.wrongdoerConsequences || ''
+          ),
+        }))
+      : params.payload.precedents,
+  };
+}
+
+export interface LiveBaslWebLookupItem {
+  id: string;
+  kind: 'attorney' | 'basl_chamber';
+  name: string;
+  district: string;
+  address: string;
+  phone: string;
+  email: string;
+  website: string;
+  specialties: string[];
+  sourceUrl?: string;
+}
+
+export async function lookupDistrictBaslAttorneys(params: {
+  district: string;
+  areaName?: string;
+  language?: string;
+}): Promise<{
+  entries: LiveBaslWebLookupItem[];
+  groundingSources: Array<{ title: string; uri: string }>;
+}> {
+  const targetLang = languageLabel(params.language || 'en');
+  const response = await callGeminiWithRetry({
+    model: FAST_MODEL_NAME,
+    contents: `Find verified enrolled Attorneys-at-Law, BASL Bar Association branch offices, or legal chambers physically located strictly inside ${params.district} District, Sri Lanka${
+      params.areaName ? ` handling ${params.areaName}` : ''
+    }.
+Return up to 4 real, publicly listed attorneys or local Bar Association chambers situated specifically inside ${params.district} District (do NOT include offices from other districts).
+Provide the final output as a valid JSON array wrapped in \`\`\`json ... \`\`\` with fields:
+"name", "kind" ("attorney" or "basl_chamber"), "address", "phone", "email", "website", "specialties" (array of 2-3 strings in ${targetLang}).
+Only include verified details found via Google Search; leave missing phone/email as "". NEVER use em-dash "—".`,
+    config: {
+      tools: [{ googleSearch: {} }],
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+    },
+  });
+
+  const chunks =
+    (response as unknown as {
+      candidates?: Array<{
+        groundingMetadata?: {
+          groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+        };
+      }>;
+    })?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+
+  const groundingSources = chunks
+    .map((c) => ({
+      title: sanitizeAiText(c.web?.title || 'Verified Source'),
+      uri: c.web?.uri || '',
+    }))
+    .filter((s) => Boolean(s.uri))
+    .slice(0, 6);
+
+  const rawText = response.text || '';
+  const match = rawText.match(/\[[\s\S]*\]/);
+  if (!match) {
+    return { entries: [], groundingSources };
+  }
+
+  try {
+    const arr = JSON.parse(match[0]) as Array<{
+      name?: string;
+      kind?: string;
+      address?: string;
+      phone?: string;
+      email?: string;
+      website?: string;
+      specialties?: string[];
+    }>;
+
+    const entries: LiveBaslWebLookupItem[] = (Array.isArray(arr) ? arr : [])
+      .filter((item) => item?.name && item?.address)
+      .slice(0, 4)
+      .map((item, idx) => ({
+        id: `web-basl-${params.district.toLowerCase().replace(/\s+/g, '-')}-${idx + 1}`,
+        kind: item.kind === 'basl_chamber' ? 'basl_chamber' : 'attorney',
+        name: sanitizeAiText(item.name || ''),
+        district: params.district,
+        address: sanitizeAiText(item.address || `${params.district}, Sri Lanka`),
+        phone: sanitizeAiText(item.phone || ''),
+        email: sanitizeAiText(item.email || ''),
+        website: sanitizeAiText(item.website || groundingSources[idx]?.uri || 'https://www.basl.lk/'),
+        specialties: Array.isArray(item.specialties)
+          ? item.specialties.filter(Boolean).slice(0, 3).map(sanitizeAiText)
+          : [params.areaName || 'Sri Lankan Law'],
+        sourceUrl: groundingSources[idx]?.uri || item.website || '',
+      }));
+
+    return { entries, groundingSources };
+  } catch {
+    return { entries: [], groundingSources };
+  }
 }

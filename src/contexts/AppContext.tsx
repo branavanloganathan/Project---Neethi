@@ -17,13 +17,20 @@ export interface UserProfile {
   lastName: string;
   contactPhone: string;
   contactAddress: string;
+  permanentDistrict: string;
+  permanentLat: number | null;
+  permanentLng: number | null;
   authProvider: 'neethi' | 'google' | string;
   loginCount: number;
   lastLoginAt: string | null;
   role: string;
   subscriptionTier: 'public' | 'premium';
   premiumPlan: string;
+  activePrimaryDesksJson: string[];
   activeAddonsJson: string[];
+  subscriptionStartedAt: string | null;
+  subscriptionExpiresAt: string | null;
+  expiryNoticeAckAt: string | null;
   preferredLang: Lang;
   dailyTokensUsed: number;
   dailyTokenLimit: number | null;
@@ -60,6 +67,7 @@ export interface NeethiRegisterInput {
   email: string;
   contactPhone: string;
   contactAddress: string;
+  permanentDistrict: string;
   password: string;
   confirmPassword: string;
   preferredLang: Lang;
@@ -235,9 +243,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       const res = await fetch(url, { ...init, headers, credentials: 'include' });
-      const data = await res.json().catch(() => ({}));
+      const rawText = await res.text();
+      let data: unknown = {};
+      if (rawText.trim()) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          if (res.ok) {
+            throw new Error('Server returned an unexpected response format. Please retry.');
+          }
+          data = { error: `Request failed (${res.status})` };
+        }
+      }
       if (!res.ok) {
-        throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+        const errMsg =
+          data && typeof data === 'object' && 'error' in data && typeof (data as { error?: unknown }).error === 'string'
+            ? (data as { error: string }).error
+            : `Request failed (${res.status})`;
+        throw new Error(errMsg);
       }
       return data as T;
     },

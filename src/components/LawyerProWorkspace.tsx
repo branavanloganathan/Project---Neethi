@@ -21,6 +21,7 @@ import { useApp } from '../contexts/AppContext';
 import { UI_TEXT } from '../lib/i18n';
 import { downloadOfficialDocumentPdf } from '../lib/pdf';
 import { PHASE_3_SECTIONS } from '../lib/phase3-checklists';
+import { getSubscriptionStatus } from '../lib/pricing-and-districts';
 import { ProPluginsAndLibrary, type ProPluginTab } from './ProPluginsAndLibrary';
 
 type ProSection = 'chamber' | 'advisor' | 'secretary' | ProPluginTab;
@@ -81,6 +82,14 @@ interface PleadingRow {
 export const LawyerProWorkspace: React.FC = () => {
   const { lang, isAuthenticated, profile, signInWithGoogle, apiFetch, refreshProfile } = useApp();
   const t = UI_TEXT[lang];
+
+  const subStatus = getSubscriptionStatus(profile || {});
+  const activePrimaryDesks = subStatus.activeDesks;
+  const hasPracticeDesk =
+    isAuthenticated &&
+    !subStatus.isExpired &&
+    (activePrimaryDesks.includes('practice') ||
+      (profile?.subscriptionTier === 'premium' && activePrimaryDesks.length === 0));
 
   const [section, setSection] = useState<ProSection>('chamber');
   const [subscribing, setSubscribing] = useState(false);
@@ -165,7 +174,7 @@ export const LawyerProWorkspace: React.FC = () => {
   const [checklistChecked, setChecklistChecked] = useState<Record<string, boolean>>({});
 
   const loadChamberData = async () => {
-    if (profile?.subscriptionTier !== 'premium') return;
+    if (!hasPracticeDesk) return;
     try {
       const data = await apiFetch<{
         cases: ChamberCase[];
@@ -187,7 +196,7 @@ export const LawyerProWorkspace: React.FC = () => {
 
   useEffect(() => {
     loadChamberData();
-  }, [profile?.subscriptionTier]);
+  }, [hasPracticeDesk]);
 
   const activeCase = cases.find((c) => Boolean(c && c.id === activeCaseId)) || null;
   const caseEv = evidence.filter((e) => e.chamberCaseId === activeCase?.id);
@@ -221,18 +230,24 @@ export const LawyerProWorkspace: React.FC = () => {
     try {
       await apiFetch('/api/payments/checkout', {
         method: 'POST',
-        body: JSON.stringify({ purpose: 'premium_subscription', plan: 'monthly', paymentMethod: 'card' }),
+        body: JSON.stringify({
+          purpose: 'premium_subscription',
+          plan: 'monthly',
+          primaryDesks: ['practice'],
+          addons: [],
+          paymentMethod: 'card',
+        }),
       });
       await refreshProfile();
       await loadChamberData();
     } catch (err: unknown) {
-      setProError(err instanceof Error ? err.message : 'Unable to activate Premium subscription.');
+      setProError(err instanceof Error ? err.message : 'Unable to activate Practice Your Case desk.');
     } finally {
       setSubscribing(false);
     }
   };
 
-  if (!isAuthenticated || profile?.subscriptionTier !== 'premium') {
+  if (!hasPracticeDesk) {
     return (
       <div className="mx-auto max-w-4xl px-4 py-10 pb-24">
         <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-black p-8 text-white">
@@ -279,7 +294,7 @@ export const LawyerProWorkspace: React.FC = () => {
               className="inline-flex min-h-[48px] items-center gap-2 rounded-lg bg-white px-6 py-2.5 text-sm font-bold text-black hover:bg-zinc-200 disabled:opacity-60"
             >
               <Gavel className="h-4 w-4" />
-              {subscribing ? 'Activating Chamber...' : isAuthenticated ? 'Activate Monthly Premium (LKR 1,550)' : `${t.signIn} & Unlock Premium`}
+              {subscribing ? 'Activating Practice Desk...' : isAuthenticated ? 'Activate Practice Your Case (LKR 1,999 / mo)' : `${t.signIn} & Unlock Practice Desk`}
             </button>
           </div>
         </div>
@@ -1017,7 +1032,7 @@ export const LawyerProWorkspace: React.FC = () => {
                         className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-[11px] font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
                       >
                         <Download className="h-3.5 w-3.5" />
-                        <span>Download Official Opinion (.pdf)</span>
+                        <span>Download Official Opinion</span>
                       </button>
                     </div>
                     <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap rounded-xl bg-zinc-50 dark:bg-zinc-950 p-3 font-sans text-xs">

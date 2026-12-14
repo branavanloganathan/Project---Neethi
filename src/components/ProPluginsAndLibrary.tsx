@@ -469,7 +469,7 @@ export const ProPluginsAndLibrary: React.FC<{ activeTab: ProPluginTab }> = ({ ac
                     className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-[11px] font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    <span>Download Summary (.pdf)</span>
+                    <span>Download Summary</span>
                   </button>
                 </div>
                 <p className="rounded-lg bg-zinc-50 dark:bg-zinc-950 p-3 text-zinc-800 dark:text-zinc-200">
@@ -614,7 +614,7 @@ export const ProPluginsAndLibrary: React.FC<{ activeTab: ProPluginTab }> = ({ ac
                   className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-950 dark:bg-white px-3 py-1.5 text-[11px] font-semibold text-white dark:text-zinc-950"
                 >
                   <Download className="h-3.5 w-3.5" />
-                  <span>Download Official Document (.pdf)</span>
+                  <span>Download Official Document</span>
                 </button>
               )}
             </div>
