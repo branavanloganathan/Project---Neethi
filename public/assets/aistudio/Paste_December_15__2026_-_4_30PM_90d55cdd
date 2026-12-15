@@ -1,0 +1,443 @@
+Neethi Premium Tier Rework Plan and AI Studio Prompts
+Dec 15, 2026
+What the current app looks like
+Both desks are one free-text form that sends a prompt to the AI. Neither follows your step-by-step workflow drawings. This plan keeps the app shell and replaces the body of the two desks.
+Layout to keep (from your screenshots)
+Area	What exists today	Decision
+Header	NEETHI logo, bell, Menu, Public Tier / Premium Tier switch, EN / සිංහල / தமிழ் toggle, clock, dark-mode button	Keep
+Welcome banner	Plan status (Annual, 5 desks, 5 add-ons, expiry date), Modify / Upgrade Plan	Keep
+Desk cards	5 cards: Practice Your Case, Corporate, Banking, ADR, Legal Study, each with an ACTIVE badge and entitlement gating	Keep
+Practice Your Case body	Two tabs (Trial & Bench Rehearsal, Full Chamber, Advisor & Secretary Suite); one dropdown, two party boxes, a heading box, a facts box, one Generate button; right panel shows output, saved sessions, Download Official PDF	Replace with the guided workspace
+ADR Desk body	Same single form; dropdown starts at Commercial Mediation (Act No. 13 of 2026); empty output panel	Replace with the guided ADR workspace
+Add-on tools	Legal Document Reader, Generator, Translator, PDF Translator, Dictionary	Do not touch
+Problems seen in the live output
+•	Meaningless test input ("asdads", "sfdsfsfs") still produced a full "Theft" bench brief. There is no validation or gating.
+•	The party names, dates and disputed points are not captured as structured data, so nothing carries from one step to the next.
+•	The two top tabs in Practice Your Case mix rehearsal and chamber tools, with no case-lifecycle order.
+Tech stack (read from the file explorer screenshot)
+•	Front end: React with TypeScript (Vite). Components include LawyerProWorkspace.tsx, PremiumShowcaseWorkspace.tsx and AppContext.tsx.
+•	Back end: Express (server.ts), Drizzle ORM (schema.ts, drizzle.config.ts), Firebase (firebase-admin, firebase-applet-config.json).
+•	AI and helpers: lib/gemini.ts, pdf.ts, i18n.ts, python-bridge.ts with a python folder, phase3-checklists.ts, pricing-and-districts.ts, seed.ts.
+•	Tables that already exist and can be reused: chamberCases, caseEvidence, caseWitnesses, caseReports, pleadingDrafts, statutoryClocks, matters, consentLogs, proDeskSessions.
+•	Existing function runPremiumDeskAssist is the current single-prompt entry point.
+Rework strategy and prompt order
+Use ten short prompts, run one at a time in Google AI Studio, and test after each. The first prompt builds one reusable step engine. Every later prompt only adds step definitions, so the code stays small and consistent.
+The pattern every step follows (taken from your Phase 1 drawings)
+1.	A warning pop-up opens first, with the ethical or legal rule that applies.
+2.	A data-entry form follows, with fields that appear or hide based on earlier answers (case type, party type, role).
+3.	A notes panel lists the validation rules for that step.
+4.	A Proceed button stays disabled until every mandatory field is filled and every verification box is ticked.
+5.	Answers carry forward automatically, for example disputed points DP-01 to DP-08 feed the evidence step.
+6.	The step ends with its "Document Produced", which the user can preview and download as PDF in English, Sinhala or Tamil.
+Prompt sequence
+#	Prompt	Scope	Result
+0	Foundation	Step engine, case file, save and resume, trilingual labels, document and PDF output, junk-input guard	Empty guided workspace under Practice Your Case
+1	Phase 1	7 steps: onboarding, interview, retainer, evidence, limitation audit, ADR screening, demand notice	Intake and KYC file through Letter of Demand
+2	Phase 2	7 steps: jurisdiction, pecuniary, territorial, procedure track, interim relief, parties, costs	Forum and procedure decision plus budget
+3	Phase 3	Forum-wise drafting A to H	Plaint, petition, indictment or application draft
+4	Phases 4 and 5	Summons, answer, default, replication, pre-trial; trial and submissions	Settled issues sheet, trial brief, written submissions
+5	Phases 6 and 7	Judgment, decree, costs, execution; appeals and revision	Decree, execution application, petition of appeal
+6	Phase 8	Foreign judgments, arbitral award enforcement, writs	Registration petition, enforcement petition, writ petition
+7	ADR Desk base	New layout, module switcher, community mediation (Phase 9, Step 1)	Mediation application and settlement record
+8	ADR Desk rest	Commercial mediation, arbitration, award enforcement (Phase 9, Steps 2 to 4)	Settlement agreement, notice of arbitration, enforcement petition
+9	Test and polish	Trilingual QA, validation, accessibility, legal review list	Release checklist
+Assumptions I made (change any of these and I will update the prompts)
+•	The two existing Practice Your Case tabs stay. A new first tab, "Guided Case Workspace (Phases 1 to 8)", becomes the default and Trial & Bench Rehearsal stays as the second tab.
+•	Phase 10 (Quazi courts) is not part of this rework. It can be added later as a separate module using the first, more detailed version of Phase 10.
+•	Commercial Mediation Act No. 13 of 2026 and the Singapore Convention law, Act No. 5 of 2024, are two different laws. The ADR Desk shows both, each in its own place.
+•	Gemini is used only for suggestions and draft text, never to decide legal eligibility. Time limits, thresholds and forum rules come from fixed rule tables in the code.
+Prompt 0: Foundation and step engine
+Before you paste anything, use Remix in AI Studio to save a copy of the working app. Paste each prompt into the same Neethi project, one at a time, and test before the next one.
+You are improving my existing app "Neethi" (React + TypeScript + Vite, Express server.ts, Drizzle ORM schema.ts, Firebase, Gemini in lib/gemini.ts, i18n.ts, pdf.ts). Do NOT rebuild the app. Do NOT change the Public Tier, Menu, subscription wizard, add-on tools, or the other desks. Keep the current design, colours, fonts, dark mode, the English / Sinhala / Tamil switch, and the entitlement checks.
+
+GOAL
+In Premium Tier > 1. Practice Your Case, add a new first sub-tab called "Guided Case Workspace (Phases 1-8)" and make it the default. Keep the existing sub-tabs "Trial & Bench Rehearsal" and "Full Chamber, Advisor & Secretary Suite" as they are.
+
+BUILD ONE REUSABLE STEP ENGINE
+1. Step definitions: create src/lib/workflow/steps/ with one file per phase. Each step has: id, phase, stepNo, title (en/si/ta), popup {title, body, lawReference}, fields[], notes[], gates[], carryForward[], documentProduced {name, template}.
+2. Field types: text, longText, date, time, number, select, multiSelect, checkbox, fileUpload, personBlock (name, NIC/Passport, address, role), repeatable list with an "Add More" button.
+3. Conditional fields: each field can have visibleWhen rules that read any earlier answer (for example caseType = Civil, or partyKind = Business).
+4. StepRunner component. For every step: (a) show the warning pop-up first, with a Next button; (b) then show the form; (c) show a collapsible Notes panel with the rules for the step; (d) keep the Proceed button disabled until all required fields are valid and all verification boxes are ticked; (e) Back button; (f) a left list of all steps showing Not started / In progress / Verified.
+5. Case file: add a "My Cases" list with a "New Case" button. Every case has a Case ID. Auto-save drafts and allow resume from any device. Reuse the existing tables chamberCases, caseEvidence, caseWitnesses, statutoryClocks and pleadingDrafts where they fit. Add two new tables with a Drizzle migration: case_step_data (id, caseId, phaseNo, stepNo, dataJson, status, verifiedAt, updatedAt) and case_documents (id, caseId, phaseNo, stepNo, docType, lang, contentJson, createdAt).
+6. Carry forward: add a helper getCaseValue(caseId, path) so later steps can read earlier answers (read-only or pre-filled).
+7. Document Produced: each step can create its document from a template and the saved data. Show a preview with Edit and Download PDF (reuse pdf.ts). Language selector: English, Sinhala, Tamil. Add the footer "Draft for review by an Attorney-at-Law".
+8. AI use: Gemini may only improve wording and suggest options. It must never invent facts, dates, section numbers, amounts, or names that are not in the saved data.
+9. Junk-input guard: before any AI call, check that required fields are filled and the text is meaningful (minimum length, not random letters). If not, show a friendly message in the user's language and do NOT call the AI.
+10. Fixed rules in code, not AI: create src/lib/legal-rules.ts for prescription periods, money thresholds and time limits, each with a comment naming the Act. Create the file with types and empty tables now; later prompts will fill it.
+11. Trilingual: put every label in i18n.ts for en, si and ta. No hard-coded English text. Keep legal terms in English in brackets after the Sinhala or Tamil word.
+12. Security: only logged-in Premium users with the Practice Your Case entitlement can use it. A user can only read and edit their own cases. Check this on the server for every API. Record client data consent in consentLogs.
+13. Responsive layout for phone, tablet and desktop. Add loading, empty and error states. Use accessible labels.
+14. Add ONE sample step, labelled "Sample", so I can test the engine. I will remove it in the next prompt.
+
+WHEN DONE
+List the files you changed or added, run the build, fix any errors, and tell me in simple steps how to test the new tab.
+Prompts 1 to 3: Practice Your Case, Phases 1 to 3
+Prompt 1: Phase 1, client consultation and pre-litigation
+Steps 1 and 2 copy your drawings screen by screen. Steps 3 to 7 use the same pattern with fields taken from your Phase 1 document.
+Using the step engine we built, replace the "Sample" step with PHASE 1: Client Consultation, Pre-Litigation Onboarding & Case Fact-Finding. Follow my hand-drawn screens exactly for Steps 1 and 2. Every step uses: pop-up, then form, then Notes, then Proceed (disabled until valid), then Document Produced. Do not call AI for anything that is a fixed rule. All text must be in English, Sinhala and Tamil.
+
+STEP 1: Ethical Screening, Conflict Checks & Client Due Diligence
+1.1 Pop-up "Conflict of Interest Audit": Under the Supreme Court (Conduct of and Etiquette for Attorneys-at-Law) Rules 1988, the lawyer must check that they do not act for an opposing party in a related matter and has no personal, financial or family interest in the outcome. Notes: tell the user that entries will automatically feed screening and the digital case file. Button: Next.
+1.2 Pop-up "Previous Counsel Clearance (No-Objection Rule)": Ask if another Attorney-at-Law handled this matter before. Three buttons: "No Previous AAL" (new case), "Yes, Previous AAL" (then ask: has the previous lawyer's fee been settled? has the client been formally released?), and "Upload Clearance (optional)" to save the no-objection letter in the case file.
+1.3 Pop-up "KYC & AML Verification": Under the Financial Transactions Reporting Act No. 6 of 2006 and the Financial Intelligence Unit guidelines, a lawyer must not accept anonymous clients or unexplained cash and must verify identity and source of funds. Show this pop-up ONLY when the case involves buying or selling real estate, managing client funds or bank accounts, or setting up or managing companies. Otherwise skip it.
+1.4 Form "Client Intake & KYC Verification" (the foundation of the physical and digital intake file): (i) Full legal name and address; (ii) certified copy upload of NIC / Passport / Business Registration; (iii) Case Type dropdown (Civil / Criminal) and upload; (iv) mobile number with OTP verification, and email address with OTP verification; (v) two tick boxes: "Conflict check log verified" and "Source of funds declaration verified". Buttons: Add More (adds another client in the same case) and Proceed.
+Notes shown on this form: NIC or Passport copy is required for every client in civil and criminal cases. Business Registration is strictly required for registered incorporated companies. If the client is a company, Form 1 / Form 20 must be uploaded and verified by the lawyer. Under the Civil Procedure Code rules, electronic service is used, so OTP verification of BOTH mobile and email is required for civil cases. All tick boxes must be ticked before Proceed is enabled.
+Document Produced: Client Intake & KYC Verification File.
+
+STEP 2: Client Interview & Chronological Fact Collection
+2.1 Factual Recording: (i) Chronological sequence with a Material Date calendar picker and an Add Next button; (ii) Locations (territorial jurisdiction): location of party and location of incident / breach / contract, each with a map picker; (iii) Identities of Parties & Witnesses: full legal name, NIC number with upload, residential or registered address, role (Party / Witness), OR "Party is a business" with business type (Sole proprietor / Partnership / Incorporated company), and for a company a Form upload (Form 1 / Form 20); Add Next; (iv) Exact Disputed Points: DP-01-FR to DP-08-FR (allow more), each marked "Common Ground" or "Triable Issue".
+Notes: list disputed points in ascending date order. Party fields change by the Case Type, Party Type and Role chosen in Step 1. Location decides the territorial jurisdiction under the Civil Procedure Code and the Code of Criminal Procedure Act. Pin down exact dates so the Prescription Ordinance periods can be checked later (use the rule table in legal-rules.ts).
+2.2 Preliminary Advice & Objective Setting (Reality Testing): (a) Clarifying the Desired Legal Outcome: client's wish/es (text); "Desired Legal Outcome (Legal Recommendation)"; "Possible Legal Outcome" and "Impossible Legal Outcome" boxes that the system fills from Step 1 and 2.1 data (use Gemini, but only from the saved data); tick box "I have something to say" that opens "Your comments on this"; after comments, enable "Realigned Desired Legal Outcome" that summarises the system view and the lawyer's comments. (b) Assessing Credibility & Evidential Weakness: a table of all disputed points (taken from 2.1 iv) with columns Type (paper / human / image / video / other, REQUIRED), Upload (optional, saved as the digital case wallet with a maximum file size), Verify (REQUIRED; the button turns from red to green and reads VERIFIED). Proceed turns on only when all relevant disputed points are verified.
+Pop-up "Candor & Ethical Duty" before 2.2 ends: an attorney has an ethical duty to give candid, honest advice; if the claim is prescribed, lacks admissible evidence or is legally untenable, advise the client frankly instead of encouraging hopeless, costly litigation.
+2.3 Document Produced: Attendance Note / Consultation Memo. Part 1: date (DD/MM/YYYY, calendar), time (24-hour clock), attendees with full name and NIC, tick box "Client is a corporate entity" which opens company name and authorised position; Add Next. Part 2 (optional, because of sensitivity): verbatim client instructions recorded by voice or video, or uploaded; the client must be told before recording; compress files before upload; choose the client name from a dropdown; tick "I confirm the statement recorded is made with my knowledge"; e-signature for each client.
+
+STEP 3: Formal Retainer & Engagement. Pop-up: champertous agreements are prohibited under the Supreme Court Rules. Form: scope of work (pre-action demand only / full trial / excluding appeals), fee and disbursement schedule (retainer, drafting, appearance fees, stamp duty estimate, Fiscal fees), mutual obligations tick boxes (frank disclosure, confidentiality under Rule 38, withdrawal conditions), e-signatures. Document Produced: Retainer Agreement / Letter of Engagement.
+STEP 4: Securing & Cataloguing Evidence. Pre-fill the dates and witnesses from Step 2.1. Master Chronology (date, event, linked exhibit), Document Inventory (original or photocopy; flag missing official registry extracts), Witness Matrix (name, address, contact, facts the witness can prove). Document Produced: Evidence & Chronology Schedule (Master Case Brief).
+STEP 5: Legal Evaluation & Limitation Audit. Choose the branch of law (Civil, Criminal, Administrative, Commercial, Labour, Personal Law). Match elements of the cause of action or offence against the proof from Step 4. Time-bar audit from legal-rules.ts: 10 years land and mortgages, 6 years written contracts, 3 years unwritten contracts and debts, 2 years delict (Prescription Ordinance); 1 month Fundamental Rights (Article 126); 6 months Labour Tribunal (Section 31B, Industrial Disputes Act). Show a red / amber / green status and the expiry date. Include quantum and recommended forum. Document Produced: Legal Opinion / Case Evaluation Memo.
+STEP 6: Mandatory ADR & Pre-Action Protocol Screening. Rule: disputes about property, debts, damages or demands up to LKR 1,000,000 (and listed minor offences) must go to a Mediation Board before court (Mediation Boards Act No. 72 of 1988 as amended). Also ask about an arbitration clause (Arbitration Act No. 11 of 1995) and voluntary mediation. If mandatory, require upload of the Certificate of Non-Settlement before Proceed. Add a button "Open ADR Desk".
+STEP 7: Letters of Demand & Statutory Notices. Choose the notice type: Letter of Demand, Section 461 CPC notice (at least 1 month before suing the State, a Minister or a public officer), Notice to Quit, or Notice of Dishonour. Fields: authority statement, factual and legal basis, demand, cure window (7 to 14 days for commercial demands; 1 full month for Section 461), consequence clause, registered post or courier proof of delivery upload. Show the earliest date the plaint can be filed. Document Produced: Letter of Demand / Statutory Notice with PODs.
+
+PHASE GATE: Phase 2 stays locked until all Phase 1 steps are Verified. Show a Phase 1 summary page with all produced documents and a "Download case bundle (PDF)" button.
+
+WHEN DONE: run the build, fix errors, list the files changed, and give me simple test steps.
+Prompt 2: Phase 2, jurisdiction and forum selection
+This phase is mostly decision logic. The rules live in legal-rules.ts and the AI only writes the explanation.
+Add PHASE 2: Jurisdiction Selection, Forum Determination & Pre-Filing Strategy, using the same step engine and the same pattern (pop-up, form, Notes, gated Proceed, Document Produced). Pre-fill everything possible from Phase 1 (case type, parties, locations, quantum, dates). Phase 2 opens only after Phase 1 is fully Verified. Put all forum and threshold rules in src/lib/legal-rules.ts as fixed data with the Act name in a comment. The AI may only explain the result in simple words; it must never choose the forum.
+
+STEP 1 Subject-Matter Jurisdiction: ask the nature of the dispute and suggest the competent forum: Fundamental Rights (Supreme Court, Article 126); prerogative writs (Court of Appeal Article 140, Provincial High Court Article 154P); company, intellectual property, admiralty, arbitration and high-value commercial matters (Commercial High Court Act No. 10 of 1996); unjust termination (Labour Tribunal, Section 31B Industrial Disputes Act); criminal offences (Magistrate's Court or High Court); land, partition, testamentary, matrimonial and general civil (District Court, Section 19 Judicature Act). Ask if any statute ousts the court. Document Produced: Jurisdictional Classification Note.
+STEP 2 Pecuniary Jurisdiction: Small Claims Court for money claims up to LKR 2,000,000 excluding interest (Section 29A Judicature Act as amended); District Court above LKR 2,000,000 and all land, partition, testamentary and matrimonial matters; Commercial High Court above LKR 50,000,000 for commercial matters arising in the Western Province. Show the option to abandon the excess above LKR 2,000,000 to use Small Claims. Exclude Chapter LIII liquid claims and special debt recovery actions. Quantum calculator: principal, pre-action interest, damages, land or share valuation. Document Produced: Quantum & Valuation Computation Sheet.
+STEP 3 Territorial Jurisdiction: Civil (Section 9 CPC): where a defendant resides, where the immovable property is, where the cause of action arose in whole or part, or where the contract was made. Criminal (Section 128 CCPA): where the offence was committed or its consequences followed. Special venues: Commercial High Court sits in Colombo for Western Province causes; Labour Tribunal where the workman was employed or the employer's registered office is. Use the Step 2.1 map locations. Document Produced: Territorial Nexus Verification Memo (defendant NIC or registered office, Grama Niladhari division, Land Registry division or police station).
+STEP 4 Procedural Track: Civil choices are Regular Plaint, Summary Procedure on liquid claims (Chapter LIII, leave to defend), Small Claims Procedure (Act No. 33 of 2022), or Summary Procedure by Petition and Affidavit (Chapter XXIV). Criminal choices are summary trial before a Magistrate, non-summary inquiry, or Attorney General indictment to the High Court. Document Produced: Procedural Track & Pleading Blueprint.
+STEP 5 Interim Relief and Asset Preservation: enjoining order or injunction (Section 662 CPC, Section 54 Judicature Act) with prima facie case, balance of convenience and irreparable injury; sequestration before judgment (Section 653 CPC); lis pendens registration for land; anticipatory bail and bail (Bail Act No. 30 of 1996). Document Produced: Interim Relief & Risk Mitigation Plan (including undertaking in damages and lis pendens draft).
+STEP 6 Party, Capacity and Representation: minors (next friend or guardian ad litem, Chapter XXXV CPC), unsound mind, insolvency; Registrar of Companies search and board resolution upload; cases against the State or public officers (Attorney General, Article 134 and Section 456 CPC) and a check that the Section 461 one-month notice period has ended. Document Produced: Party Capacity & Joinder Checklist.
+STEP 7 Cost, Stamp Duty and Security: stamp duty, Fiscal fees, publication fees, and security for costs for non-resident plaintiffs (Section 416 CPC). Document Produced: Litigation Budget & Stamp Duty Schedule. Add a client approval e-signature box.
+
+End with a Phase 2 decision summary card: Forum, Court location, Procedure, Interim relief, Budget. Phase 3 opens only after this card is Verified.
+
+WHEN DONE: run the build, fix errors, list files changed, and give me simple test steps.
+Prompt 3: Phase 3, drafting and filing initial court documents
+This is the largest phase. If AI Studio stops or gives errors, split it into 3A (A, E, F: civil, family, commercial and IP) and 3B (B, C, D, G, H: criminal, labour, appellate, writs, fundamental rights).
+Add PHASE 3: Drafting & Filing Initial Court Documents, with the same step engine. Phase 3 opens only after Phase 2 is Verified. Read the forum chosen in Phase 2 and show ONLY the matching drafting module below. Pre-fill party details, facts, disputed points, jurisdiction and quantum from Phases 1 and 2. Each module has: (1) a pre-filing gate with the statutory time limit and notice checks, (2) a drafting wizard with one screen per part of the document, (3) a Filing Checklist with the stamps and registry items, (4) a draft preview with Edit and Download PDF in English, Sinhala or Tamil. AI may only draft wording from the saved data and must put "[TO BE CONFIRMED]" for anything missing. Never invent facts, section numbers or amounts.
+
+A. CIVIL (District Court / Commercial High Court): proxy with NIC or passport number, mobile number and email; Section 461 CPC notice check for State cases (at least 1 month before filing; show a block if not met); Plaint under Section 40 CPC: court heading and parties, statement of jurisdiction, material averments with accrual date, prayer (money decree, declaration of title, ejectment, damages, interest, costs); document list (Sections 50 to 52) and witness list (Section 121); interlocutory petition and affidavit for an enjoining order (Section 662) with undertaking in damages; filing items: stamps, Precept for Summons (Form 17), Summons (Form 16), Fiscal service.
+B. CRIMINAL (Magistrate's Court / High Court): First Information Report or B-Report (Sections 109 and 115 CCPA); Charge Sheet (Section 167); Indictment by State Counsel (Section 160 onward) with counts, witness list and productions list; private prosecution complaint and affidavit (Section 136); bail motion and affidavit (Bail Act No. 30 of 1996), with a High Court petition for non-bailable special statutes.
+C. LABOUR (Labour Tribunal): block if more than 6 months have passed since termination; Form A application and statement of claim (appointment date, last post, last monthly salary, date and nature of termination, narrative, reliefs, documents, witnesses). No proxy needed; allow a Trade Union official. Also support Industrial Court and arbitration references (Sections 3, 4 and 10 IDA).
+D. APPEALS AND REVISION: Notice of Appeal within 14 days with security and stamps; Petition of Appeal within 60 days with grounds, certified judgment and appellate proxy; revision petition and affidavit; Supreme Court leave to appeal petition. Show a countdown from the judgment date.
+E. FAMILY AND MATRIMONIAL: proxy, marriage certificate details, children, grounds under the CPC or Personal Law (Kandyan Law, Muslim Marriage and Divorce Act, Thesavalamai), prayers for custody, access, property and alimony; pendente lite maintenance petition with income and expense affidavit; restraining motion (Prevention of Domestic Violence Act or Section 662).
+F. COMMERCIAL AND IP (Commercial High Court): commercial plaint (above LKR 50 million, Western Province); company petitions for oppression or winding up (Sections 224, 233 or 270 Companies Act No. 7 of 2007) with company forms and board resolutions; IP infringement plaint and ex-parte injunction petition (Section 126 IP Act No. 36 of 2003) with undertaking in damages.
+G. WRITS (Court of Appeal / Provincial High Court): writ petition and affidavit of verification for Certiorari, Mandamus, Prohibition, Quo Warranto or Habeas Corpus; grounds checklist (ultra vires, lack of jurisdiction, natural justice, legitimate expectation, irrationality); interim stay motion; addressed envelopes for all respondents and the Attorney General.
+H. FUNDAMENTAL RIGHTS (Supreme Court): block if more than 1 month since the act (or since the Human Rights Commission inquiry ended); petition under Article 126 with Attorney General as mandatory respondent; Articles breached (11, 12, 13, 14 and others); prayer for leave to proceed, declaration, compensation; affidavit (by the detainee's lawyer or relative if detained); exhibits such as JMO report and police entries.
+
+Show a Phase 3 forum matrix at the end: forum, initiating document, supporting filings, governing law, relief. Verified drafts move the case to Phase 4.
+
+WHEN DONE: run the build, fix errors, list files changed, and give me simple test steps.
+Prompts 4 to 6: Practice Your Case, Phases 4 to 8
+Prompt 4: Phases 4 and 5, pleadings, pre-trial, trial and submissions
+Add PHASE 4 and PHASE 5 with the same step engine and pattern. Phase 4 opens after the Phase 3 draft is Verified and the user marks it "Filed" (ask for the filing date and case number). Use the user's role (Plaintiff side or Defendant side) chosen at the start of Phase 4 to show the right steps and documents.
+
+PHASE 4: Pleadings, Service, Answer, Replication & Pre-Trial Case Management
+Step 1 Summons and service (Sections 55 to 70 CPC): precept (Form 17), summons (Form 16), mode of service (Fiscal, registered post or electronic to the address in the pleadings, or substituted service under Section 60 with an affidavit); upload the Fiscal's Return or Affidavit of Service; show the returnable date.
+Step 2 Defendant's appearance and Answer (Sections 71 to 92): defence proxy, time granted to file the Answer, answer builder with specific traverse of each plaint paragraph (warn that general denials count as admissions), special pleas (prescription, res judicata, jurisdiction, waiver, estoppel), reconvention or set-off, lists of documents (Sections 50/52) and witnesses (Section 121).
+Step 3 Default and ex-parte trial (Section 84 onward): plaintiff's motion to proceed ex-parte; ex-parte decree record; defendant's application to vacate under Section 86 with petition, affidavit showing accident or good cause, and a proposed Answer.
+Step 4 Replication (Sections 100 to 105): replication builder answering each new fact, special plea or reconvention; then mark "Pleadings Closed".
+Step 5 Pre-trial conference (Chapter XA, Section 79B onward): tender admissions, written issues of fact and law, updated witness and document lists; judge's hearing record; framing of issues (Section 142G). Document Produced: Pre-Trial Minutes & Settled Issues Sheet.
+
+PHASE 5: Trial, Examination of Witnesses, Evidence & Submissions
+Step 1 Opening (Sections 150 to 155): who has the right to begin; opening speech notes; exhibit register with P1, P2... and D1, D2... linked to the settled issues. Document Produced: Trial Brief & Opening Speech Notes.
+Step 2 Witness examination: for each witness a planner for evidence-in-chief (no leading questions, Section 142 Evidence Ordinance), cross-examination (leading allowed, Section 143), and re-examination (limited to matters from cross-examination; no new documents without leave, Section 153 CPC and Section 159 Evidence Ordinance). Add an optional "Practice this witness" mode that uses Gemini to ask sample questions from the saved facts. Document Produced: Notes of Evidence log.
+Step 3 Close of plaintiff's case: submission of no case and the court's ruling.
+Step 4 Defence case: defence witnesses, D exhibits, rebuttal evidence by leave, close of trial.
+Step 5 Written submissions (Sections 184 to 187): outline builder with summary of pleadings and settled issues, witness credibility and contradictions, law applied to each issue, and the relief prayed. Document Produced: Written Submissions / Closing Brief.
+
+Keep the existing "Trial & Bench Rehearsal" tab working. Link the rehearsal to the settled issues of the active case.
+
+WHEN DONE: run the build, fix errors, list files changed, and give me simple test steps.
+Prompt 5: Phases 6 and 7, judgment, execution, appeals and revision
+Add PHASE 6 and PHASE 7 with the same step engine and pattern.
+
+PHASE 6: Judgment, Decree, Taxation of Costs & Execution
+Step 1 Judgment (Sections 184 to 189 CPC): record the judgment date and upload the certified copy; summary of points for determination, decision and reasons (Section 187). Start the appeal clock (see Phase 7) and show it on the case page.
+Step 2 Decree (Sections 189 to 193): decree drafting form (reliefs, property description, sums, interest rate, cost allocation), objections and settlement by the judge, signed and dated decree upload. Document Produced: Formal Decree.
+Step 3 Taxation of costs (Sections 211 to 217): bill of costs builder (stamps, professional fees by fee scale, witness allowances, Fiscal fees), notice to opponent, taxation hearing record, Registrar's Certificate of Costs.
+Step 4 Application for execution (Sections 217 to 225; Section 224): decree particulars, payments received, mode of execution sought, balance due; show-cause notice when much time has passed. Document Produced: Application for Execution of Decree.
+Step 5 Modes of execution: movable property writ (seizure and sale), immovable property writ (proclamation, attachment, auction), delivery of specific property and eviction, civil arrest and imprisonment, and examination of the judgment debtor (Section 219). Track each writ, Fiscal's report and return.
+
+PHASE 7: Appeals, Revisions & Post-Trial Remedies
+Step 1 Time-bar audit and Notice of Appeal (Sections 754 to 757): Notice of Appeal within 14 days of judgment or decree, with stamps and security bond; petition of appeal within 60 days. Show a countdown and a red block when a limit has passed.
+Step 2 Perfection: Petition of Appeal builder (grounds: errors of law, misdirection on facts, wrongful admission or rejection of evidence, no jurisdiction), all respondents, appellate proxy, record transmission checklist.
+Step 3 Stay of execution (Section 763): the appellant must show substantial loss and give security; form for the stay motion and security affidavit. Remind the user that an appeal does not stop execution automatically.
+Step 4 Revision (Section 753 CPC, Article 138 Constitution): petition and affidavit for grave injustice, patent illegality or lack of jurisdiction; discretionary remedy.
+Step 5 Hearing and disposal: written submissions, oral hearing record, appellate judgment and decree (affirm, reverse, vary, set aside or remand).
+
+All deadlines come from legal-rules.ts. The AI must never calculate or change a deadline.
+
+WHEN DONE: run the build, fix errors, list files changed, and give me simple test steps.
+Prompt 6: Phase 8, foreign judgments, arbitral awards and writs
+Add PHASE 8 with the same step engine and pattern.
+
+Step 1 Foreign judgments (Chapter XLIV CPC, Reciprocal Enforcement of Judgments Ordinance No. 4 of 1921, Foreign Judgments Extension Act No. 39 of 2000): ask if the country is a reciprocating territory. If yes, use the registration track: ex-parte application, certified copy of the foreign judgment, affidavit, proof of finality, leave to register in the Commercial High Court or District Court. If no, use the common law track: a District Court plaint on the foreign judgment as a debt, with fresh proof of the foreign court's jurisdiction and finality. Document Produced: Foreign Judgment Registration Petition or Plaint.
+Step 2 Arbitral awards (Arbitration Act No. 11 of 1995, Sections 31 and 32): enforcement petition and affidavit in the High Court (Commercial High Court in the Western Province), with the original or certified award and the arbitration agreement. Show the narrow grounds for refusal in Section 32 (incapacity, invalid agreement, no proper notice, excess of jurisdiction, public policy) and state clearly that the court does not review the merits. Document Produced: Enforcement Petition & Certified Arbitral Award. Link this step to the ADR Desk award enforcement module.
+Step 3 Prerogative writs (Articles 140 and 154P): choose Certiorari, Mandamus, Prohibition, Quo Warranto or Habeas Corpus; grounds checklist; writ petition, affidavit of verification, interim stay motion. Document Produced: Writ Petition & Interim Stay Motion.
+
+WHEN DONE: run the build, fix errors, list files changed, and give me simple test steps.
+Prompts 7 and 8: ADR Desk (Phase 9)
+The ADR Desk keeps the current desk card, header line and two-panel layout (work area on the left, Desk Output & Saved Sessions on the right). Only the contents change. It uses the same step engine as Practice Your Case, so Prompt 0 must be finished first.
+Prompt 7: ADR Desk layout and community mediation
+Rework "4. ADR Desk" (Mediation, Arbitration, Conciliation) in Premium Tier. Keep the desk card, ACTIVE badge, entitlement check, header text, dark mode, and the English / Sinhala / Tamil switch. Keep the two-panel layout: guided steps on the left, and "Desk Output & Saved Sessions" on the right with a "Download Official PDF" button. Remove the old single form (sector dropdown, Party A, Party B, heading, facts box, Generate button) from this desk only.
+
+NEW STRUCTURE
+1. A module switcher at the top with 4 modules: (1) Community Mediation, (2) Commercial Mediation, (3) Arbitration, (4) Award Enforcement. Build only module 1 in this prompt. Show modules 2 to 4 as tabs marked "Coming next".
+2. Use the same step engine: pop-up, form, Notes, gated Proceed, Document Produced.
+3. Create an "ADR Matter" file with its own ID, auto-saved, with a list of my ADR matters and a New ADR Matter button. Add an optional field to link it to a case in Practice Your Case (read the parties and claim amount from that case). Add tables adr_matters and adr_step_data with a Drizzle migration.
+4. Right panel: saved sessions list, document preview, Download Official PDF in English, Sinhala or Tamil, with the footer "Draft for review by an Attorney-at-Law".
+5. Do not call AI for eligibility. Put the threshold and rules in src/lib/legal-rules.ts. Use the junk-input guard.
+
+MODULE 1: COMMUNITY MEDIATION (Mediation Boards Act No. 72 of 1988, as amended)
+Step 1 Eligibility screening. Ask: type of dispute (movable property, immovable property, debt, damages, other demand, or a listed minor offence), the claim amount, and where the dispute or property is located. Rule: claims or demands up to LKR 1,000,000 and specified minor offences must go through mediation before a court of first instance will accept the case. Show one of three results: "Mediation is compulsory", "Mediation is optional", or "Check with a lawyer". Pop-up: statements made in mediation are confidential and cannot be used later in court.
+Step 2 Application to the Panel. Form for the aggrieved party and the other party (name, NIC, address, contact), details of the dispute, the relief wanted, the Mediation Board area (the local Panel of Mediators where the dispute or property is), and supporting documents upload. Document Produced: Application to the Chairman of the Panel of Mediators.
+Step 3 Constitution of the Board and preparation. Explain that a 3-member Board is formed with members chosen or nominated by the disputants under the Mediation Boards Commission. Pop-up: legal representation by an Attorney-at-Law is generally NOT allowed at the Board (narrow exceptions, such as a spouse or a guardian of a person under disability), so this step is a self-preparation guide: a fact summary, a list of documents to carry, a list of what the client wants and what the client could accept, and a short plain-language briefing. Record the mediation date and attendance.
+Step 4 Outcome. Choose one: (a) Settled: record the terms in writing, with a note that the settlement is sent to the court to be entered as a decree; Document Produced: Settlement Agreement. (b) Not settled or the other party defaulted: upload the Certificate of Non-Settlement from the Chairman; this unlocks court filing. Add a button "Continue in Practice Your Case" that opens the case at Phase 2.
+
+Phase summary card at the end: Eligibility result, Board area, Outcome, Documents.
+
+WHEN DONE: run the build, fix errors, list files changed, and give me simple test steps.
+Prompt 8: ADR Desk, commercial mediation, arbitration and award enforcement
+Continue the ADR Desk. Turn on modules 2, 3 and 4 using the same step engine, ADR Matter file and two-panel layout. Link the matter to Practice Your Case where it makes sense. AI may only draft wording from saved data and must write "[TO BE CONFIRMED]" for missing facts. All rules and time limits come from legal-rules.ts.
+
+MODULE 2: COMMERCIAL MEDIATION
+Step 1 Choose the route: voluntary institutional mediation, or court-annexed mediation (needs the written consent of the parties). Show the Commercial Mediation Act No. 13 of 2026 as the framework for this desk. Ask for the parties, the contract, the amount and the nature of the dispute.
+Step 2 International settlement check: ask if the settlement is an international commercial mediated settlement. If yes, show the Recognition and Enforcement of International Settlement Agreements Resulting from Mediation Act No. 5 of 2024 (Singapore Convention) as the enforcement basis, with a checklist of what must be kept (the signed agreement, proof it came from mediation, mediator details).
+Step 3 Settlement builder: obligations of each party, payment or repayment schedule with dates, operational changes, default clause, confidentiality, governing law, and how it will be enforced. Document Produced: Mediated Commercial Settlement Agreement, with e-signature boxes for every party.
+
+MODULE 3: ARBITRATION (Arbitration Act No. 11 of 1995, UNCITRAL Model Law approach)
+Step 1 Arbitration agreement check: upload the clause or submission agreement; confirm it is in writing and covers the dispute. Pop-up: if a valid arbitration agreement exists, the court can stay a parallel court case under Section 5.
+Step 2 Notice of Arbitration: parties, clause, dispute summary, relief claimed, the arbitrator appointed by the claimant, and a call on the other side to constitute the tribunal. Document Produced: Notice of Arbitration. Track proof of delivery.
+Step 3 Tribunal tracker: tribunal members, procedure agreed, hearing dates, oaths, evidence list, procedural orders, and timelines. Show reminders for the dates the user enters.
+Step 4 Interim measures: checklist for asking the court for interim protective measures to support the arbitration. Document Produced: Interim Measures Application draft.
+Step 5 Award record: upload the reasoned arbitral award, record the date and the amounts, and the parties' deadlines.
+
+MODULE 4: AWARD ENFORCEMENT AND SETTING ASIDE (Sections 31 and 32)
+Step 1 Choose: enforce the award, or resist enforcement and ask to set it aside.
+Step 2 Enforcement application: summary petition and affidavit in the High Court (Commercial High Court in the Western Province), with the original or certified award and the arbitration agreement. Document Produced: Enforcement Petition & Certified Arbitral Award.
+Step 3 Grounds checker for Section 32: party incapacity, invalid agreement, no proper notice, award beyond the submission, public policy. State clearly that the court does not review the merits of the dispute.
+Step 4 Result: record the High Court Order or Decree in terms of the award and add a button "Continue to execution" that opens Phase 6 of Practice Your Case.
+
+WHEN DONE: run the build, fix errors, list files changed, and give me simple test steps.
+Prompts C1 to C3: Courtroom Simulation
+This adds a live, step-by-step "Courtroom Simulation" tab to Practice Your Case. The user plays the lawyer for their own side. The AI plays everyone else, using only the case facts from Phases 1 to 4 and fixed Sri Lankan rules. Run C1 first, then C2, then C3, and repeat Prompt 9 (testing) after C3. The layout follows your five mock-ups: a case bar on top, a 9-step roadmap on the left, the courtroom scene in the middle, and the transcript, exhibits and legal references on the right.
+Decisions taken from your answers
+•	The simulation opens from Phase 5 (trial) of the user's own saved case and has its own tab. It needs the settled issues, parties, witnesses and exhibits from Phases 1 to 4.
+•	First courts: District Court (civil) in C2 and Magistrate's Court (criminal) in C3. High Court, Court of Appeal and Supreme Court come later with the same engine.
+•	The user picks a side. The AI plays the other side, the judge, the witnesses and the court staff. Judge mode is left for a later version.
+•	The user answers by typing a question, answer or submission, or by choosing one of the A to D decision points, then pressing Submit. Narrative moments use a Next button.
+•	Each courtroom is drawn live in code (layered SVG and CSS), so characters move, speak in bubbles and react after every Submit. No static pictures.
+•	Scoring, hints (switchable) and a downloadable debrief PDF are included.
+Who does what
+Role	Played by	Decides	Based on
+Judge or Magistrate	Rules engine, AI only phrases the words	Objections, admissibility, procedure, final order	Evidence Ordinance, CPC and CCPA rule tables
+Opposing counsel	AI	Questions, objections, submissions	Opponent's pleadings and facts from Phases 1 to 4
+Witnesses	AI, limited to a knowledge sheet	Answers (can say "I do not know")	Witness matrix, exhibits, prior statements
+Court staff (Registrar, Mudaliyar, Clerk, Interpreter)	Script	Calling the case, marking exhibits, reading charges, translating	Court procedure and language table
+Lawyer	The user	Questions, objections, tendering documents, submissions	Own case file
+Court language by district
+The plan uses Article 24 of the Constitution as amended (sources below, read from search results, so confirm the full text). In short: Sinhala and Tamil are the languages of the courts throughout Sri Lanka. Sinhala is used as the language of the court in all areas except where Tamil is the language of administration, where Tamil is used. The record and proceedings are in the language of the court. A party or their lawyer may start proceedings, file pleadings and take part in either Sinhala or Tamil. English may be used for records and proceedings only in courts listed in a Minister's direction under Article 24(4); Gazette Extraordinary No. 2376/26 of 21 March 2024 is one such direction.
+District group	Default court language	Record language	English use
+Northern Province (Jaffna, Kilinochchi, Mannar, Vavuniya, Mullaitivu) and Eastern Province (Trincomalee, Batticaloa, Ampara)	Tamil	Tamil	Only if the court is on the Article 24(4) schedule
+All other districts	Sinhala	Sinhala	Only if the court is on the Article 24(4) schedule
+Any district	User may speak Sinhala or Tamil; an interpreter is shown when the language differs	Follows the court	Same as above
+Sources: Constitution of Sri Lanka, Chapter IV (Wikisource), Constitution text with amendments (Asia Pacific Forum), Gazette Extraordinary No. 2376/26.
+Prompt C1: Simulation engine, courtroom screen and language
+In Premium Tier > 1. Practice Your Case, add a new sub-tab "Courtroom Simulation" and a button "Enter Courtroom Simulation" on the Phase 5 (Trial) page of a saved case. Reuse the step engine, case file, auto-save, junk-input guard, trilingual labels (i18n.ts), PDF export, security checks and legal-rules.ts we already built. Do not change the other desks or tabs.
+
+START SCREEN
+1. Choose a saved case. The simulation needs Phases 1 to 4 data (parties, facts, disputed points, settled issues, witnesses, exhibits, pleadings). If something is missing, show exactly what is missing and a button to go to that step.
+2. Choose my side (Plaintiff, Defendant, Prosecution, Defence, Petitioner, Respondent, as fits the case).
+3. Choose the court and district. Load the court-language rule for that district from a new seeded table court_language_rules (district, province, default court language, record language, englishPermittedUnderArt24_4 true/false, notes). Default: Northern and Eastern Province districts = Tamil; all other districts = Sinhala. The user can speak Sinhala or Tamil in any court; show an Interpreter character when the language differs from the court language. Allow English only if englishPermittedUnderArt24_4 is true for that court. Mark the table "to be verified by a lawyer" and put the source note "Constitution Article 24" in a comment.
+4. Choose difficulty: Learner, Standard, Hard (Hard means stricter judge, sharper opposing counsel, more evasive witnesses). Hints on/off. Timer on/off.
+5. Press "Start Simulation".
+
+CASE BIBLE (built once at start, saved, and never shown to the user)
+Build a private JSON "case bible" from Phases 1 to 4: both sides' versions of the facts, the settled issues, each witness with a knowledge sheet (what they know, what they do not know, what they would deny, what they have said before, and any hidden inconsistency), the exhibits list, admissions, and the opponent's pleadings. If the opponent's side has no data, ask Gemini to infer a reasonable version ONLY from the facts, and mark it as inferred. Never add new facts, names, dates or amounts that are not in the case.
+
+SCREEN LAYOUT (follow my mock-ups; keep the app's colours, dark mode and fonts)
+- Top case bar: case title and number, offence or action, court, mode, progress %, timer, XP score.
+- Left: "Case Practice Flow", a vertical roadmap of 9 steps with status Completed (green tick), Active (highlighted), Upcoming and Locked. Below it, "Current Active Task" with quick buttons (View Plaint, View Answer, View Settled Issues, and so on).
+- Centre: a LIVE courtroom drawn in code (layered SVG and CSS, one layout per court type). Show the judge's bench, witness box, both counsel tables, court staff, the dock for criminal courts, and the public gallery. Show characters with name labels. The speaker is highlighted and talks in a speech bubble. Animate simple movements (witness walks to the box, judge raises the gavel, counsel stands up). Add a "speed" control and a Skip button. Make it work on phones by stacking the panels with tabs.
+- Right: Live Court Transcript (auto-scrolling, in the court language), Exhibits (P1, P2... and D1, D2..., each with an Open button), Legal References for the current step, and action buttons (Raise Objection, Tender Document, Refer to Settled Issues, Cite Precedent, Request Adjournment).
+- Bottom response bar: depending on the moment show (a) a text box for my question, answer or submission, (b) the Decision Point with options A to D, (c) a Next button for narrative moments. The main button is "Submit Response" (or "Next"). Disable it until the input is valid. After I submit, play the reactions in order, one by one, with a short typing indicator: for example opposing counsel objects, the judge rules, the witness answers, then the Court clerk records.
+
+TURN ENGINE
+Build a state machine: courtType, stepNo, subStepNo, whose turn it is, pending objection, current witness, exhibits marked, questions asked, rulings. Save every turn in tables sim_sessions, sim_turns and sim_scores with a Drizzle migration, so the user can pause and resume.
+For each user input, do this in order: (1) the junk-input guard; (2) ask Gemini to CLASSIFY the input only and return JSON (is it a question, objection, submission or document tender; is it leading; is it relevant to a settled issue; is it repeated; does it go beyond the pleadings); (3) the rules engine in code decides the ruling using the rule table in legal-rules.ts (for example: leading questions are not allowed in examination-in-chief but are allowed in cross-examination, under the Evidence Ordinance; re-examination only on matters raised in cross-examination; a document not listed in the pleadings is not allowed without leave of court); (4) Gemini only PHRASES the judge's ruling and the other characters' words in the court language, in the right title and tone. Witness answers come ONLY from that witness's knowledge sheet; if the lawyer asks about something the witness would not know, the witness says so.
+
+SCORING AND DEBRIEF
+Award XP and show a live score using a fixed rubric: relevant questions, correct objections, correct use of exhibits, following the settled issues, proper tone, and finding the hidden inconsistencies. Hints (if on) appear as a small note with no spoilers. At the end create a Debrief report with the score, what went well, mistakes with the rule that applied, missed opportunities, and a transcript. Allow Download PDF and also save the transcript as the Phase 5 "Notes of Evidence" document.
+
+SAFETY AND PRIVACY
+Show "Practice simulation. Not legal advice and not a prediction of the real outcome" on the start screen and the debrief. Keep all case data private to the user. Do not send case data to any other service than our Gemini call.
+
+Build only the shared engine and the screen in this prompt. Add one developer-only demo case (hidden from normal users) so I can test. The courts themselves come in the next prompts.
+
+WHEN DONE: run the build, fix errors, list files changed, and give me simple test steps.
+Prompt C2: District Court (civil) courtroom
+Using the Courtroom Simulation engine, add the DISTRICT COURT (civil) module. Use the District Court scene (judge's bench, witness box, plaintiff and defendant counsel tables, Registrar and Mudaliyar, public gallery, and an interpreter seat). The 9-step roadmap is:
+1. Filing of plaint and summons
+2. Filing of answer by the defendant
+3. Settling of issues and admissions
+4. Plaintiff's case: examination-in-chief and cross-examination
+5. Plaintiff closes the case (and any submission of no case)
+6. Opening of the defendant's case
+7. Defence evidence and witness testimony
+8. Written submissions and oral arguments
+9. Judgment and decree
+Show the legal reference for each step from the verified table in legal-rules.ts only. Do NOT copy section numbers from any picture or from memory. If a section number is not yet in the table, show the step name without a number.
+
+HOW EACH SIDE PLAYS
+- If I am the PLAINTIFF's lawyer: I confirm the plaint and the document and witness lists (step 1), review the answer and reply (step 2), agree admissions and settle the issues with the judge (step 3), lead my own witnesses in examination-in-chief and re-examine them, and raise objections when the defence cross-examines (steps 4 and 5), then submit (step 8).
+- If I am the DEFENDANT's lawyer: I confirm the answer (step 2), settle issues (step 3), cross-examine the plaintiff's witnesses and raise objections (step 4), may make a submission of no case (step 5), lead my witnesses (steps 6 and 7), then submit (step 8).
+- The AI plays the other counsel, the witnesses, the judge and the court staff. Opposing counsel follows the opponent's pleadings, and the witnesses follow their knowledge sheets from the case bible.
+
+WHAT HAPPENS AT EACH MOMENT
+- Mix free typing and A to D Decision Points. Example decision point: how to challenge a witness on a contradiction with a document (confront with the plaint, object to oral evidence that varies a written contract, tender a defence document for identification, or question a missing stamp on an agreement). The A to D options are written from the live state of the case, but how each option is judged comes from the rules engine.
+- Objections the opposing counsel and I can raise, decided by the rules engine: leading question in chief, hearsay, irrelevant to the settled issues, outside the pleadings, document not on the list of documents (needs leave), document not properly stamped, oral evidence varying a written contract, repeated question, and a question putting facts not in evidence.
+- When I tender a document, the clerk marks it P1, P2... for the plaintiff or D1, D2... for the defence, and the judge may admit it, admit it subject to proof, or reject it, with a reason.
+- If I miss a good objection, opposing counsel may take advantage and the debrief explains what I missed. If I make a poor objection, the judge overrules it with a short reason.
+- Step 5: if I am the defendant's lawyer I may submit "no case to answer". The judge decides using the burden of proof and the issues, and gives reasons.
+- Step 8: I type my written or oral submission in a structured form (summary of pleadings and issues, evidence on each issue, law, relief prayed). Opposing counsel gives a short reply. The judge may ask me questions from the bench.
+- Step 9: the judge delivers a judgment issue by issue, using ONLY the evidence actually led in this simulation (the transcript and marked exhibits) and the burden of proof, then the decree. Add "Practice outcome, not a prediction". Add a button "Continue to Phase 6 (Judgment, Decree and Execution)".
+
+LANGUAGE AND PROCEDURE BY DISTRICT
+Run the whole proceeding in the court language chosen by the district rule. Court titles, forms of address and standard phrases must come from a reviewed glossary file (src/lib/court-glossary.ts) with entries in English, Sinhala and Tamil, marked "to be reviewed by a practising lawyer". Show the Interpreter when the witness or lawyer speaks a different language, and have the Registrar read the record back in the court language.
+
+WHEN DONE: run the build, fix errors, list files changed, and give me simple test steps for both sides (plaintiff and defendant).
+Prompt C3: Magistrate's Court (criminal) courtroom
+Using the same engine, add the MAGISTRATE'S COURT (criminal, summary trial) module. Use the Magistrate's Court scene (Magistrate's bench, witness box, prosecution table, defence table, the dock with the accused and a police officer, Court clerk, interpreter seat, public gallery). The 9-step roadmap is:
+1. Institution of proceedings (B-Report or charge sheet, or private prosecution)
+2. Reading the charge to the accused and plea
+3. Examination-in-chief of the complainant or police witness
+4. Cross-examination of the police officer or witness
+5. Re-examination by the prosecution
+6. Prosecution case closes (and any application for discharge or acquittal)
+7. Recording the statement of the accused (statement from the dock or evidence on oath, as the rules allow)
+8. Defence evidence and submissions
+9. Order: acquittal or conviction, and sentence
+Take every section number only from the verified table in legal-rules.ts (the pictures contain section numbers I have not verified). If a number is missing, show the step name only.
+
+HOW EACH SIDE PLAYS
+- Default: I am the DEFENCE lawyer and the AI plays the Police prosecutor, the police witnesses, the complainant and the Magistrate. Also allow me to be the PROSECUTION (private prosecution or police prosecutor) with the AI playing the defence.
+- The prosecution carries the burden of proof beyond reasonable doubt; the accused may remain silent. The Magistrate's ruling logic must follow this.
+- At step 2 I advise the accused (typed) and enter the plea. If the plea is guilty, skip to a mitigation and sentence step with a sentence only inside the range set in the rule table for that offence; if the rule is missing, show "[SENTENCE RANGE TO BE CONFIRMED]".
+- Steps 3 to 5 follow the same examination rules as the District Court module: no leading questions in chief, leading questions allowed in cross-examination, re-examination only on matters from cross-examination.
+- Criminal objections decided by the rules engine include: a statement made to a police officer and the rules on its use against the accused, evidence of recovery of an item following information from the accused, missing independent witnesses (a point of weight, not an objection), contradictions with the Police Information Book entries or the B-Report, hearsay, and an unfair or compound question. Keep these in the rule table with a "to be verified" flag.
+- Evidence exhibits come from the case: First Information Report, B-Report, seizure list or productions, medical or JMO report, and so on, each opened from the Exhibits panel.
+- Example decision point at step 4: how to challenge the evidence of recovery (challenge the discovery evidence, question the failure to call independent witnesses, point out the timing mismatch in the Police Information Book, or ask for the original station records). Judge the options with the rules engine.
+- The Magistrate delivers the order using only the evidence led in the simulation. State "Practice outcome, not a prediction". Add a button to open Phase 3 bail and Phase 7 appeal pages for the same case.
+
+LANGUAGE AND PROCEDURE BY DISTRICT
+Use the same district court-language rule and glossary as the District Court module. In the dock, show an Interpreter for the accused when their language differs from the court language.
+
+WHEN DONE: run the build, fix errors, list files changed, and give me simple test steps for both defence and prosecution.
+Later courts
+The High Court, Court of Appeal and Supreme Court use the same engine as C1 and follow your remaining three mock-ups. Run C4 to C6 after C1 to C3 work.
+Prompt C4: High Court (criminal trial) courtroom
+Using the Courtroom Simulation engine, add the HIGH COURT (criminal trial on indictment) module. Use the High Court scene (Judge's bench, witness box, State Counsel table, defence table, the dock with the accused and a prison or police officer, Registrar, interpreter seat, public gallery; and a jury box if the trial is with a jury). The 9-step roadmap is:
+1. Indictment and framing of charges (service of the indictment, reading the counts, plea, and the choice of trial with or without a jury if the law allows)
+2. Opening address by State Counsel
+3. Examination-in-chief of a State witness
+4. Cross-examination of the witness
+5. Re-examination by the prosecution
+6. Prosecution case closes (and any application for acquittal at that stage)
+7. Defence case and witness testimony (the accused's options: statement from the dock, evidence on oath, or silence, as the rules allow)
+8. Final oral submissions
+9. Judicial summing up and judgment or verdict
+Take every section number only from the verified table in legal-rules.ts. If a number is missing, show the step name only.
+
+HOW IT PLAYS
+- Default: I am the DEFENCE lawyer. The AI plays State Counsel, the State witnesses (including a medical officer or other expert), the Judge, and the Registrar. Also allow me to be STATE COUNSEL with the AI playing the defence.
+- The prosecution must prove each count beyond reasonable doubt. The Judge's reasoning must follow this.
+- Expert witnesses: the AI expert answers only from the reports in the case file (for example the post-mortem report, crime scene sketch, forensic report). Example decision point: how to challenge medical evidence (challenge qualifications, confront with a contradicting report such as the police inquest report, query the estimated time range, or object to speculation). The options are written from the live case; how each is judged comes from the rules engine.
+- Use the same examination and objection rules as in C2 and C3, plus: expert opinion limits, dying declarations and statements to police under the rules table, and prior inconsistent statements from the police investigation statements.
+- Step 8: I give a timed oral submission. The Judge may ask questions from the bench based on gaps in my submission.
+- Step 9: the summing up and verdict use ONLY the evidence led in this simulation, count by count. If a jury is used, show a simple jury panel and a verdict. Then, for a conviction, add a sentencing hearing with mitigation, within the range in the rule table (otherwise "[SENTENCE RANGE TO BE CONFIRMED]"). State "Practice outcome, not a prediction". Add buttons to open Phase 3 (bail) and Phase 7 (appeal).
+- Language: use the district court-language rule and glossary, with an interpreter for the accused or witnesses when needed.
+- Never invent case names, citations or law report references. Use only authorities the user has attached or that exist in the verified authorities table; otherwise write "[AUTHORITY TO BE ADDED]".
+
+WHEN DONE: run the build, fix errors, list files changed, and give me simple test steps for both defence and State Counsel.
+Prompt C5: Court of Appeal (appeals and writs) courtroom
+Using the same engine, add the COURT OF APPEAL module for appeals and writ applications. This module is argument-based: there are no live witnesses. Use the Court of Appeal scene (the bench of judges from the rule table, the Registrar, the petitioner or appellant counsel table, the respondent and Attorney General table, the lectern, and the public gallery). The 9-step roadmap is:
+1. Filing of the appeal or writ petition and supporting affidavit
+2. Notice of the application, leave granted, or Rule Nisi where it applies
+3. Filing of objections, counter-affidavits and written submissions
+4. Oral arguments by counsel for the petitioner or appellant
+5. Questions and interventions from the bench
+6. Oral arguments by counsel for the respondents or the Attorney General
+7. Reply submissions by the petitioner or appellant
+8. Bench reserves judgment or asks for clarifications
+9. Pronouncement of the judgment or order (dismissed, writ issued, or leave to appeal to the Supreme Court)
+Take every article and section number only from the verified table in legal-rules.ts.
+
+HOW IT PLAYS
+- I choose to appear for the PETITIONER or APPELLANT, or for the RESPONDENTS (including the Attorney General). The AI plays the judges, the other side's counsel and the Registrar.
+- Build the argument record from the user's own filed documents (petition, affidavit, impugned order, objections, written submissions from Phases 3, 7 and 8). The bench's questions must come from real gaps and weaknesses in those documents and in what I say. Typical bench issues: delay, locus standi, an alternative statutory remedy, whether the decision was ultra vires or against natural justice, and whether exceptional circumstances exist.
+- Example decision point: how to justify going straight to writ when a statutory appeal exists (cite a binding authority on failure of natural justice, show excess of jurisdiction on the face of the record, argue irreparable harm and public interest, or rely on exceptional circumstances). Judge each option with the rules engine and the verified authorities.
+- Oral argument has a time limit per step and a visible timer. Each time I press Submit, the bench may interrupt with a question and I must answer before I continue.
+- The "Briefs and Authorities" panel lists the petition, impugned order and written submissions, each with an Open button, plus an authorities list. Buttons: Cite Case Precedent, Submit Authorities Volume, Answer Bench Question, Request Leave to Tender Notes.
+- Step 9: give the order with reasons, using only the filed documents and what was argued. State "Practice outcome, not a prediction". Add buttons to open Phase 7 (appeals) and Phase 8, Step 3 (writs).
+- Never invent case names, citations or law report references. Use only authorities the user has attached or that exist in the verified authorities table; otherwise write "[AUTHORITY TO BE ADDED]".
+- Language: follow the court-language rule and glossary. Show an interpreter or a translation note where the record language differs, and show a reminder that translations of the record may be needed on appeal (to be verified).
+
+WHEN DONE: run the build, fix errors, list files changed, and give me simple test steps for both sides.
+Prompt C6: Supreme Court (fundamental rights) courtroom
+Using the same engine, add the SUPREME COURT module for fundamental rights applications under Article 126, with appeals added later. It is argument-based like the Court of Appeal module. Use the Supreme Court scene (the bench with the number of judges from the rule table, Registrar, petitioner's counsel table, the Attorney General's table, lectern, public gallery). The 9-step roadmap is:
+1. Filing of the petition and application for leave to proceed
+2. Leave to proceed considered and granted by the bench
+3. Filing of respondents' objections and counter-affidavits
+4. Filing of written submissions and the list of authorities
+5. Oral submissions by counsel for the petitioner
+6. Bench interventions and inquiries
+7. Respondents' submissions, including the Attorney General's address
+8. Reply submissions by the petitioner
+9. Judgment reserved, then final judgment and relief
+Take every article, section and rule number only from the verified table in legal-rules.ts. In step 1, check the one-month time limit from the Phase 3 rules and show a red block if the case is out of time.
+
+HOW IT PLAYS
+- I appear for the PETITIONER or for the RESPONDENTS and the Attorney General. The AI plays the bench, the other side and the Registrar.
+- Build the record from the Phase 3 (Fundamental Rights) petition, affidavit and exhibits, and the respondents' version from the case bible. The articles in issue (for example Articles 11, 12, 13 and 14) are taken from the user's petition.
+- The bench asks about the specific executive or administrative action, whether the petitioner exhausted other remedies, and the legal test being argued (for example equality and proportionality). Example decision point: how to meet an equality-threshold question (cite a binding Supreme Court authority, apply a proportionality test to the executive act, address the reasonableness of the classification, or argue breach of natural justice). Judge each option with the rules engine and verified authorities.
+- Same time limits, bench interruptions, authorities panel and buttons as in the Court of Appeal module (Cite SC Precedent, Submit Authorities Volume, Answer Bench Query, Request Final Relief Draft).
+- Step 9: give the judgment with reasons and the relief (declaration, compensation, directions), using only the filed documents and what was argued. State "Practice outcome, not a prediction".
+- Never invent case names, citations or law report references. Use only authorities the user has attached or that exist in the verified authorities table; otherwise write "[AUTHORITY TO BE ADDED]".
+- Language: follow the court-language rule and glossary.
+
+WHEN DONE: run the build, fix errors, list files changed, and give me simple test steps for both sides.
+Added points for C4 to C6. Please also ask an Attorney-at-Law to confirm the jury and non-jury rules in the High Court, the number of judges on each bench, the Supreme Court Rules on leave to proceed, and the sentencing ranges. Also paste the "never invent citations" line from C4 into C2 and C3 so every court follows it.
+Extra points to confirm with an Attorney-at-Law (for the simulation)
+Item	Where it appears	What to confirm
+Section numbers shown in the mock-ups	For example B-Report "Sec. 136" versus Sections 109 and 115 in your Phase 3 notes; settling of issues "Sec. 146" versus Section 142G in your Phase 4 notes; answer "Sec. 72" versus Sections 71 to 92	Correct section for each step, then load only those into legal-rules.ts
+Evidence rules used by the rules engine	Leading questions, hearsay, oral evidence versus written contracts, statements to police, recovery of items	Section numbers and any exceptions, before they are locked
+Court titles and forms of address	Registrar, Mudaliyar, Court clerk, "Your Honour" or "My Lord" by court	Correct titles and phrasing in English, Sinhala and Tamil by court level
+Courts permitted to use English	Article 24(4) directions, for example Gazette Extraordinary No. 2376/26	The full current list of listed courts
+Areas outside the Northern and Eastern Provinces where Tamil is the language of administration	District court-language table	Whether any courts there should default to Tamil
+Sentencing ranges	Magistrate's Court sentence step	The range for each offence you plan to support
+Prompt 9: Testing, trilingual QA and legal review
+Run this after Prompt 8, then fix what it finds before any real client uses the desks.
+Do a full quality pass on "1. Practice Your Case" (Guided Case Workspace, Phases 1-8) and "4. ADR Desk". Do not add new features.
+
+1. Build and run the app. Fix every TypeScript, console and server error.
+2. Walk through every step of every phase and every ADR module with test data. Check: pop-ups appear first, Proceed stays disabled until required fields and tick boxes are done, conditional fields show and hide correctly, carry-forward data appears in later steps, auto-save and resume work, and every Document Produced previews and downloads as PDF.
+3. Test junk input ("asdasd", empty fields, one-letter answers). The app must show a friendly message and must not call the AI.
+4. Trilingual check: switch English, Sinhala and Tamil on every screen and PDF. Fix missing keys, cut-off text, wrong fonts and broken PDF characters. Keep legal terms in English in brackets.
+5. Security check: a user without the entitlement cannot open these desks; a user cannot read or change another user's case or ADR matter; every API checks the logged-in user on the server.
+6. Make a list of every fixed rule in src/lib/legal-rules.ts (Act, section, number of days or amount) in one table so a lawyer can review it. Save it as docs/legal-rules-review.md.
+7. Test on a phone-size screen and in dark mode. Fix layout problems.
+8. Give me a short release checklist and a list of anything you could not fix.
+Points to confirm with an Attorney-at-Law before launch
+Item	Where it appears	What to confirm
+Mediation law names	Phase 1 Step 6 and the live ADR Desk show Act No. 13 of 2026; Phase 9 shows Act No. 5 of 2024	That these are two different laws, and the correct titles and in-force dates
+Contract limitation period	Your Phase 1 Step 2.1 drawing note differs from the Phase 1 document (6 years written, 3 years unwritten)	The current Prescription Ordinance periods; use one table only
+Mediation threshold	LKR 1,000,000 (Phase 1 and Phase 9)	The ceiling after the 2024 amendment and the list of minor offences
+Court thresholds	Small Claims up to LKR 2,000,000; Commercial High Court above LKR 50,000,000	Current gazetted values and the Western Province rule
+CPC section ranges in Phase 6	Modes of execution cited as Sections 225 to 362, with sub-ranges that overlap, and debtor examination (Section 219) listed after Section 225	Correct section numbers for each execution mode
+Appeal time limits	14 days notice and 60 days petition (civil); criminal appeals described only as 14 days	Separate limits for criminal appeals, and which court hears them
+Lawyers at the Mediation Board	Generally barred, with narrow exceptions	Exact wording of the exceptions, so the Step 3 pop-up is accurate
+Every time limit, threshold and section number should be checked once and locked in legal-rules.ts. The app should then use only that file, never AI, for these answers.
