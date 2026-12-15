@@ -96,7 +96,7 @@ function adaptParamsForModel(
 
 async function generateWithTimeout(
   params: GenerateContentParameters,
-  timeoutMs = 22_000
+  timeoutMs = 26_000
 ): Promise<GenerateContentResponse> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -119,12 +119,12 @@ async function callGeminiWithRetry(
   }
   const primaryModel = typeof params.model === 'string' && params.model ? params.model : FAST_MODEL_NAME;
   const alternateModel = primaryModel === FAST_MODEL_NAME ? MODEL_NAME : FAST_MODEL_NAME;
-  const primaryDelays = [500, 1200];
+  const primaryDelays = [350, 950];
   let lastError: unknown;
 
   for (let attempt = 0; attempt <= primaryDelays.length; attempt++) {
     try {
-      return await generateWithTimeout(adaptParamsForModel(params, primaryModel), 22_000);
+      return await generateWithTimeout(adaptParamsForModel(params, primaryModel), 26_000);
     } catch (err) {
       lastError = err;
       if (isRetryableGeminiError(err) && attempt < primaryDelays.length) {
@@ -137,10 +137,10 @@ async function callGeminiWithRetry(
   }
 
   if (isRetryableGeminiError(lastError)) {
-    const altDelays = [800];
+    const altDelays = [500];
     for (let attempt = 0; attempt <= altDelays.length; attempt++) {
       try {
-        return await generateWithTimeout(adaptParamsForModel(params, alternateModel), 25_000);
+        return await generateWithTimeout(adaptParamsForModel(params, alternateModel), 28_000);
       } catch (altErr) {
         lastError = altErr;
         if (isRetryableGeminiError(altErr) && attempt < altDelays.length) {
@@ -232,12 +232,12 @@ export async function askSecondBrain(params: {
 
   const systemInstruction = `You are a fast, accurate Sri Lankan Legal Information Assistant.
 RULES:
-1. Respond ENTIRELY in ${targetLang}. EVERY narrative field (title, whatHappened, yourRights, remedies[], recommendedOutcomeSummary, deadlines, recommendedAuthority, citations[].reference, citations[].relevance, disclaimer) MUST be written in ${targetLang} script/language ONLY. NEVER use Devanagari/Hindi characters. When Sinhala or Tamil is requested, write legal prose and statute titles in Sinhala or Tamil while preserving exact Act numbers, Article numbers, and Section numbers (e.g., "1978 ආණ්ඩුක්‍රම ව්‍යවස්ථාව - 12(1), 13(1), 14(1)(h), 17, 126 වගන්ති" or "1978 அரசியலமைப்பு - உறுப்புரைகள் 12(1), 13(1), 14(1)(h), 17, 126").
+1. Respond ENTIRELY in ${targetLang}. EVERY narrative field (title, whatHappened, yourRights, remedies[], recommendedOutcomeSummary, deadlines, recommendedAuthority, citations[].reference, citations[].relevance, disclaimer) MUST be written in ${targetLang} script/language ONLY. NEVER use Devanagari/Hindi characters. When Sinhala or Tamil is requested, write legal prose and statute titles in Sinhala or Tamil while preserving exact Act numbers, Article numbers, and Section numbers (Example: "1978 ආණ්ඩුක්‍රම ව්‍යවස්ථාව - 12(1), 13(1), 14(1)(h), 17, 126 වගන්ති" or "1978 அரசியலமைப்பு - உறுப்புரைகள் 12(1), 13(1), 14(1)(h), 17, 126").
 2. Classify the user's question into the single best matching "detectedAreaSlug" from VALID SRI LANKAN LEGAL AREA SLUGS.
 3. Follow "Source or Silence": ONLY cite Sri Lankan statutes, exact Articles/Sections, and case citations grounded in VERIFIED STATUTES, VERIFIED STATUTORY PROVISIONS, VERIFIED CASES, or DEFAULT AREA CONTEXT Statutes below. NEVER leave whatHappened, yourRights, remedies, or citations empty.
-4. In "yourRights", explicitly cite exact applicable Articles/Sections from Sri Lankan statutes (e.g., Constitution Articles 11, 12(1), 13(1), 14(1)(h), 17, 126; Code of Criminal Procedure Act No. 15 of 1979 ss.32, 36, 37, 109, 115; Motor Traffic Act Cap. 203 ss.135, 162; Consumer Affairs Authority Act No. 9 of 2003 s.13; Industrial Disputes Act s.31B; Prescription Ordinance; Bail Act No. 30 of 1996).
+4. In "yourRights", explicitly cite exact applicable Articles/Sections from Sri Lankan statutes (Example: Constitution Articles 11, 12(1), 13(1), 14(1)(h), 17, 126; Code of Criminal Procedure Act No. 15 of 1979 ss.32, 36, 37, 109, 115; Motor Traffic Act Cap. 203 ss.135, 162; Consumer Affairs Authority Act No. 9 of 2003 s.13; Industrial Disputes Act s.31B; Prescription Ordinance; Bail Act No. 30 of 1996).
 5. In "remedies", provide 2 to 4 actionable concrete remedies in ${targetLang}. In "citations", provide 1 to 4 verified statutory/case citations with exact provision numbers and checkedDate.
-6. Set "requiresCourtDirectly" = true ONLY when the issue strictly requires Court filing without an administrative complaint (e.g., Arrest/Bail, Supreme Court Fundamental Rights Art. 126, Divorce/PDVA/Maintenance, Land Title/Partition/Eviction, Urgent District Court Injunction).
+6. Set "requiresCourtDirectly" = true ONLY when the issue strictly requires Court filing without an administrative complaint (Example: Arrest/Bail, Supreme Court Fundamental Rights Art. 126, Divorce/PDVA/Maintenance, Land Title/Partition/Eviction, Urgent District Court Injunction).
 7. Set "involvesMonetaryClaim" = true when compensation, refund, unpaid salary/gratuity, loan/cheque recovery, or property damages apply.
 8. State clearly in disclaimer (in ${targetLang}): "Legal information, not legal advice".
 9. NEVER use em-dash "—"; always use hyphen "-".`;
@@ -963,7 +963,7 @@ export async function translatePublicSections(params: {
   const targetLang = languageLabel(params.targetLanguage);
   const promptText = `Translate EVERY text field inside the JSON object below into ${targetLang}.
 STRICT RULES:
-1. Preserve exact statute Act numbers, Article/Section numbers (e.g., s.13, Art. 12(1), Art. 126, No. 9 of 2003), dates, monetary figures (LKR), and precedent IDs cleanly while translating ALL surrounding prose, headings, statute titles inside citations[].reference, citations[].relevance, remedies, authority names, deadlines, pathway compatibility notes, and precedent descriptions strictly into natural, accurate ${targetLang}.
+1. Preserve exact statute Act numbers, Article/Section numbers (Example: s.13, Art. 12(1), Art. 126, No. 9 of 2003), dates, monetary figures (LKR), and precedent IDs cleanly while translating ALL surrounding prose, headings, statute titles inside citations[].reference, citations[].relevance, remedies, authority names, deadlines, pathway compatibility notes, and precedent descriptions strictly into natural, accurate ${targetLang}.
 2. When translating to Sinhala (සිංහල), use ONLY pure Sinhala Unicode script plus Latin numerals/section numbers where needed; NEVER output Hindi/Devanagari, Bengali, Telugu, or Tamil characters.
 3. When translating to Tamil (தமிழ்), use ONLY pure Tamil Unicode script plus Latin numerals/section numbers where needed; NEVER output Sinhala, Bengali, Telugu, or Hindi/Devanagari characters.
 4. When translating to English, translate every Sinhala/Tamil field completely into natural formal Sri Lankan legal English.
@@ -1124,20 +1124,59 @@ export async function lookupDistrictBaslAttorneys(params: {
   groundingSources: Array<{ title: string; uri: string }>;
 }> {
   const targetLang = languageLabel(params.language || 'en');
-  const response = await callGeminiWithRetry({
-    model: FAST_MODEL_NAME,
-    contents: `Find verified enrolled Attorneys-at-Law, BASL Bar Association branch offices, or legal chambers physically located strictly inside ${params.district} District, Sri Lanka${
-      params.areaName ? ` handling ${params.areaName}` : ''
-    }.
+  const promptText = `Find verified enrolled Attorneys-at-Law, BASL Bar Association branch offices, or legal chambers physically located strictly inside ${params.district} District, Sri Lanka${
+    params.areaName ? ` handling ${params.areaName}` : ''
+  }.
 Return up to 4 real, publicly listed attorneys or local Bar Association chambers situated specifically inside ${params.district} District (do NOT include offices from other districts).
 Provide the final output as a valid JSON array wrapped in \`\`\`json ... \`\`\` with fields:
 "name", "kind" ("attorney" or "basl_chamber"), "address", "phone", "email", "website", "specialties" (array of 2-3 strings in ${targetLang}).
-Only include verified details found via Google Search; leave missing phone/email as "". NEVER use em-dash "—".`,
-    config: {
-      tools: [{ googleSearch: {} }],
-      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-    },
-  });
+Only include verified details you are confident about; leave missing phone/email as "". NEVER use em-dash "—".`;
+
+  let response: GenerateContentResponse;
+  try {
+    response = await generateWithTimeout(
+      adaptParamsForModel(
+        {
+          model: FAST_MODEL_NAME,
+          contents: promptText,
+          config: {
+            tools: [{ googleSearch: {} }],
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          },
+        },
+        FAST_MODEL_NAME
+      ),
+      12_000
+    );
+  } catch (searchErr) {
+    if (!isRetryableGeminiError(searchErr)) {
+      throw formatGeminiError(searchErr);
+    }
+    response = await callGeminiWithRetry({
+      model: FAST_MODEL_NAME,
+      contents: promptText,
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              name: { type: Type.STRING },
+              kind: { type: Type.STRING },
+              address: { type: Type.STRING },
+              phone: { type: Type.STRING },
+              email: { type: Type.STRING },
+              website: { type: Type.STRING },
+              specialties: { type: Type.ARRAY, items: { type: Type.STRING } },
+            },
+            required: ['name', 'kind', 'address', 'phone', 'email', 'website', 'specialties'],
+          },
+        },
+      },
+    });
+  }
 
   const chunks =
     (response as unknown as {
@@ -1194,5 +1233,226 @@ Only include verified details found via Google Search; leave missing phone/email
     return { entries, groundingSources };
   } catch {
     return { entries: [], groundingSources };
+  }
+}
+
+export async function askScopedChatbot(params: {
+  tier: 'public' | 'premium';
+  language: string;
+  question: string;
+  publicAreas: string[];
+  subscribedDesks: string[];
+  subscribedAddons: string[];
+  history?: Array<{ role: string; text: string }>;
+}): Promise<{ reply: string; isOffScope: boolean }> {
+  const targetLang = languageLabel(params.language);
+  const assistantName = params.tier === 'premium' ? 'Neethi AI Pro' : 'Neethi AI';
+
+  const allowedScopeDescription =
+    params.tier === 'public'
+      ? [
+          `1. The 12 Sri Lankan Public Tier Legal Areas ONLY: ${params.publicAreas.join(', ')}.`,
+          `2. The Neethi Public Tier 8-Step Application Process: Ask Your Question, Legality (Know Your Right), Recommend Action (district authority & BASL/Legal Aid finder), Documentation Process (LKR 299 fixed fee, waived to LKR 0 for active Premium subscribers), Complaint Document Pack verification & PDF viewing/downloading, Filing Pathway (Online/Offline), Track & Follow-Up, Complete & App Rating.`,
+          `3. General Settings, Application Menu tabs (Profile, Complaint History, Downloads Vault, Subscription & Billings, User Queries, Notifications, PDPA Privacy Controls, Help & About).`,
+          `STRICTLY OFF-SCOPE IN PUBLIC TIER: Any Premium-only features (Practice Your Case, Corporate Desk, Banking Desk, ADR Desk, Legal Study Desk, Document Reader/Generator/Translators/Dictionary), non-legal topics (cooking, sports, weather, coding, entertainment, general gossip), or inappropriate/harmful requests.`,
+        ].join('\n')
+      : [
+          `1. User's ACTIVELY SUBSCRIBED Premium Primary Desks ONLY: ${
+            params.subscribedDesks.length ? params.subscribedDesks.join(', ') : 'None currently active'
+          }.`,
+          `2. User's ACTIVELY SUBSCRIBED Secondary Add-ons ONLY: ${
+            params.subscribedAddons.length ? params.subscribedAddons.join(', ') : 'None currently active'
+          }.`,
+          `3. Complimentary Premium Features (Legal News on Sri Lankan Parliament legislation & judgments, Trending Legal Topics on law implementation/arrests/bails/investigations, Neethi Library).`,
+          `4. All 12 Public Tier Sri Lankan Legal Areas (${params.publicAreas.join(', ')}), Public Tier 8-step process, Subscription & Billing, and General Settings.`,
+          `STRICTLY OFF-SCOPE: Unsubscribed Premium Desks/Add-ons NOT listed as active above, non-legal topics (cooking, sports, coding, trivia, weather, entertainment), or inappropriate/harmful questions.`,
+        ].join('\n');
+
+  const recentContext =
+    params.history && params.history.length > 0
+      ? `\nRECENT CHAT HISTORY:\n${params.history
+          .slice(-6)
+          .map((h) => `${h.role === 'user' ? 'User' : assistantName}: ${h.text}`)
+          .join('\n')}`
+      : '';
+
+  const systemInstruction = `You are "${assistantName}", the strictly scoped Sri Lankan legal application assistant.
+ALLOWED SCOPE:
+${allowedScopeDescription}
+
+CRITICAL RESPONSE RULES:
+1. Respond ENTIRELY in ${targetLang}.
+2. Check if the user's question falls strictly inside the ALLOWED SCOPE above.
+   - If the question is irrelevant, non-legal, inappropriate, asks about an unsubscribed Premium module, or falls outside the 12 Public Tier legal areas in Public Tier:
+     Set "isOffScope" = true. In "reply", output a polite, clear CAUTION NOTE in ${targetLang} stating that the question is irrelevant/out of scope and that ${assistantName} is only permitted to answer subjective matters within ${
+    params.tier === 'public'
+      ? 'the 12 Public Tier Sri Lankan legal areas, Public Tier workflow, and General Settings'
+      : 'your actively subscribed Premium features, Public Tier legal areas, and Neethi application matters'
+  }.
+   - Otherwise, set "isOffScope" = false.
+3. BREVITY & FORMAT RULE (STRICT): NEVER write long essays or walls of text. Always reply with a crisp 1-sentence summary followed strictly by 3 to 5 short bullet key points ("- ...") clarifying the matter concisely.
+4. NEVER use the em-dash character "—"; always use hyphen "-".`;
+
+  const response = await callGeminiWithRetry({
+    model: FAST_MODEL_NAME,
+    contents: `${recentContext}\n\nUSER QUESTION: ${params.question}`,
+    config: {
+      systemInstruction,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          isOffScope: { type: Type.BOOLEAN },
+          reply: { type: Type.STRING },
+        },
+        required: ['isOffScope', 'reply'],
+      },
+    },
+  });
+
+  const parsed = safeParseJsonObject<{ isOffScope?: boolean; reply?: string }>(response.text);
+  const replyText = sanitizeAiText(
+    parsed.reply ||
+      '- Please ask a concise question regarding Sri Lankan legal areas, your active features, or Neethi settings.'
+  );
+  return {
+    isOffScope: Boolean(parsed.isOffScope),
+    reply: replyText,
+  };
+}
+
+export interface LiveNewsArticleDraft {
+  slug: string;
+  kind: 'news' | 'trending';
+  publishedDate: string;
+  titleEn: string;
+  titleSi: string;
+  titleTa: string;
+  summaryEn: string;
+  summarySi: string;
+  summaryTa: string;
+  impactEn: string;
+  impactSi: string;
+  impactTa: string;
+  linkedCitation: string;
+  sourceUrl: string;
+}
+
+export async function refreshLiveSriLankaLegalNews(
+  kind: 'news' | 'trending',
+  corpusHints: string[] = []
+): Promise<LiveNewsArticleDraft[]> {
+  const focusPrompt =
+    kind === 'news'
+      ? 'Sri Lanka Parliament Acts, Bills, Amendments, Gazette notifications, and landmark Sri Lankan Supreme Court / Court of Appeal judgments'
+      : 'Sri Lankan law enforcement implementation updates, Magistrate & High Court bail rulings, notable arrests, and ongoing statutory investigations in Sri Lanka';
+
+  const contextBlock = corpusHints.length
+    ? `\nExisting verified Sri Lankan items (generate distinct, complementary Sri Lankan briefings without duplicating slugs):\n- ${corpusHints.slice(0, 6).join('\n- ')}`
+    : '';
+
+  const promptContent = `Generate 3 verifiable, accurate Sri Lankan legal briefings focusing strictly on ${focusPrompt}.${contextBlock}
+Return a valid JSON array of objects with fields:
+"slug" (kebab-case unique id), "publishedDate" (YYYY-MM-DD), "titleEn", "titleSi", "titleTa", "summaryEn", "summarySi", "summaryTa", "impactEn", "impactSi", "impactTa", "linkedCitation" (Act/Case/Gazette ref), "sourceUrl" (official parliament.lk / lawnet.gov.lk / police.lk / supremecourt.lk URL).
+All Sinhala (Si) and Tamil (Ta) fields must be pure natural script with exact Act/Case numbers preserved. NEVER use em-dash "—".`;
+
+  let response: GenerateContentResponse;
+  try {
+    response = await generateWithTimeout(
+      adaptParamsForModel(
+        {
+          model: FAST_MODEL_NAME,
+          contents: promptContent,
+          config: {
+            tools: [{ googleSearch: {} }],
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          },
+        },
+        FAST_MODEL_NAME
+      ),
+      12_000
+    );
+  } catch (searchErr) {
+    if (!isRetryableGeminiError(searchErr)) {
+      throw formatGeminiError(searchErr);
+    }
+    response = await callGeminiWithRetry({
+      model: FAST_MODEL_NAME,
+      contents: promptContent,
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              slug: { type: Type.STRING },
+              publishedDate: { type: Type.STRING },
+              titleEn: { type: Type.STRING },
+              titleSi: { type: Type.STRING },
+              titleTa: { type: Type.STRING },
+              summaryEn: { type: Type.STRING },
+              summarySi: { type: Type.STRING },
+              summaryTa: { type: Type.STRING },
+              impactEn: { type: Type.STRING },
+              impactSi: { type: Type.STRING },
+              impactTa: { type: Type.STRING },
+              linkedCitation: { type: Type.STRING },
+              sourceUrl: { type: Type.STRING },
+            },
+            required: [
+              'slug',
+              'publishedDate',
+              'titleEn',
+              'titleSi',
+              'titleTa',
+              'summaryEn',
+              'summarySi',
+              'summaryTa',
+              'impactEn',
+              'impactSi',
+              'impactTa',
+              'linkedCitation',
+              'sourceUrl',
+            ],
+          },
+        },
+      },
+    });
+  }
+
+  const rawText = response.text || '';
+  const match = rawText.match(/\[[\s\S]*\]/);
+  if (!match) return [];
+
+  try {
+    const parsed = JSON.parse(match[0]) as Array<Partial<LiveNewsArticleDraft>>;
+    if (!Array.isArray(parsed)) return [];
+    const today = new Date().toISOString().slice(0, 10);
+    return parsed
+      .filter((item) => item.titleEn && item.summaryEn)
+      .slice(0, 3)
+      .map((item, idx) => ({
+        slug: sanitizeAiText(item.slug || `live-${kind}-${Date.now()}-${idx}`)
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-'),
+        kind,
+        publishedDate: sanitizeAiText(item.publishedDate || today).slice(0, 10),
+        titleEn: sanitizeAiText(item.titleEn || ''),
+        titleSi: sanitizeAiText(item.titleSi || item.titleEn || ''),
+        titleTa: sanitizeAiText(item.titleTa || item.titleEn || ''),
+        summaryEn: sanitizeAiText(item.summaryEn || ''),
+        summarySi: sanitizeAiText(item.summarySi || item.summaryEn || ''),
+        summaryTa: sanitizeAiText(item.summaryTa || item.summaryEn || ''),
+        impactEn: sanitizeAiText(item.impactEn || ''),
+        impactSi: sanitizeAiText(item.impactSi || item.impactEn || ''),
+        impactTa: sanitizeAiText(item.impactTa || item.impactEn || ''),
+        linkedCitation: sanitizeAiText(item.linkedCitation || 'Sri Lanka Law Update'),
+        sourceUrl: sanitizeAiText(item.sourceUrl || 'https://www.lawnet.gov.lk/'),
+      }));
+  } catch {
+    return [];
   }
 }

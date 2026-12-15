@@ -3,12 +3,19 @@ import { Bell, Check, Clock, RefreshCw, X } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
 import { useLiveDateTime } from '../lib/datetime';
 
+import type { AppNotification } from '../contexts/AppContext';
+
 interface NotificationPanelProps {
   open: boolean;
   onClose: () => void;
+  onNavigateNotification?: (n: AppNotification) => void;
 }
 
-export const NotificationPanel: React.FC<NotificationPanelProps> = ({ open, onClose }) => {
+export const NotificationPanel: React.FC<NotificationPanelProps> = ({
+  open,
+  onClose,
+  onNavigateNotification,
+}) => {
   const {
     lang,
     profile,
@@ -52,7 +59,7 @@ export const NotificationPanel: React.FC<NotificationPanelProps> = ({ open, onCl
       ref={panelRef}
       role="dialog"
       aria-label="User Notifications"
-      className="fixed right-3 top-16 z-50 w-[min(94vw,400px)] rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-zinc-950 dark:text-zinc-100 shadow-2xl overflow-hidden"
+      className="fixed right-2 sm:right-4 top-16 sm:top-[70px] z-50 w-[min(94vw,400px)] max-h-[82vh] flex flex-col rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-zinc-950 dark:text-zinc-100 shadow-2xl overflow-hidden"
     >
       {/* Header */}
       <div className="flex items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/90 px-4 py-3">
@@ -121,8 +128,12 @@ export const NotificationPanel: React.FC<NotificationPanelProps> = ({ open, onCl
               <button
                 key={n.id}
                 type="button"
-                onClick={() => markNotificationRead(n.id)}
-                className={`w-full text-left px-4 py-3 transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-900/70 ${
+                onClick={() => {
+                  markNotificationRead(n.id);
+                  onNavigateNotification?.(n);
+                  onClose();
+                }}
+                className={`w-full min-h-[48px] text-left px-4 py-3 transition-colors hover:bg-zinc-100 dark:hover:bg-zinc-900/80 ${
                   n.isRead ? 'bg-white dark:bg-zinc-950' : 'bg-zinc-50/90 dark:bg-zinc-900/50'
                 }`}
               >

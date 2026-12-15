@@ -4,12 +4,13 @@
  */
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, Bell, Briefcase, Clock, Menu, Moon, Scale, Sun, X } from 'lucide-react';
-import { AppProvider, useApp } from './contexts/AppContext';
+import { AppProvider, useApp, type AppNotification } from './contexts/AppContext';
 import { PublicWorkspace, type MatterRecord } from './components/PublicWorkspace';
 import { PremiumShowcaseWorkspace } from './components/PremiumShowcaseWorkspace';
 import { WelcomeAndAuthGate } from './components/WelcomeAndAuthGate';
 import { AppMenuDrawer, type MenuTab } from './components/AppMenuDrawer';
 import { NotificationPanel } from './components/NotificationPanel';
+import { ChatbotWidget } from './components/ChatbotWidget';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { useLiveDateTime } from './lib/datetime';
@@ -29,6 +30,7 @@ const NeethiShell: React.FC = () => {
     authError,
     clearAuthError,
     unreadNotificationsCount,
+    markNotificationRead,
     apiFetch,
     refreshProfile,
   } = useApp();
@@ -84,12 +86,13 @@ const NeethiShell: React.FC = () => {
     return () => window.removeEventListener('gmp-quota-exceeded', handler);
   }, []);
 
-  // Reset gate if signed out
+  // Reset gate and default route cleanly on sign-out or expired status check
   useEffect(() => {
     if (!isAuthenticated) {
       setGatePassed(false);
       setBellOpen(false);
       setMenuOpen(false);
+      setRoute('public');
     }
   }, [isAuthenticated]);
 
@@ -97,6 +100,52 @@ const NeethiShell: React.FC = () => {
     setRoute(nextRoute);
     setBellOpen(false);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleNavigateNotification = async (n: AppNotification) => {
+    markNotificationRead(n.id);
+    setBellOpen(false);
+
+    if (n.actionTarget === 'menu:subscription' || n.kind === 'premium_activation' || n.kind === 'refund') {
+      setMenuTab('subscription');
+      setMenuOpen(true);
+      return;
+    }
+    if (n.actionTarget === 'menu:queries' || n.kind === 'user_query') {
+      setMenuTab('tokens');
+      setMenuOpen(true);
+      return;
+    }
+    if (n.kind === 'subscription_expiry' || n.kind === 'subscription_expiry_expired') {
+      setProSectionRequest('fee-builder');
+      setRoute('pro');
+      setMenuOpen(false);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+
+    if (n.matterId || n.actionTarget?.startsWith('matter:')) {
+      const stepMatch = n.actionTarget?.match(/^matter:(\d+)$/);
+      const targetStep = stepMatch ? Number(stepMatch[1]) : undefined;
+      try {
+        const list = await apiFetch<MatterRecord[]>('/api/matters');
+        const found = n.matterId ? list.find((m) => m.id === n.matterId) : list[0];
+        if (found) {
+          setRoute('public');
+          setMenuOpen(false);
+          setResumeMatter(
+            targetStep ? { ...found, activeWindow: targetStep } : found
+          );
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+          return;
+        }
+      } catch {
+        // fallback below
+      }
+    }
+
+    setRoute('public');
+    setMenuOpen(false);
   };
 
   if (showWelcomeSplash) {
@@ -166,88 +215,100 @@ const NeethiShell: React.FC = () => {
         </div>
       )}
 
-      {/* 3-Zone Top Bar Contract */}
+      {/* Centered Logo & Navigation Tabs Header */}
       <header className="sticky top-0 z-30 border-b border-zinc-200 dark:border-zinc-800 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md no-print">
-        <div className="mx-auto flex h-14 max-w-[1440px] items-center justify-between gap-6 px-4 md:px-6">
-          {/* Zone 1: Brand + Square Logo */}
-          <button
-            type="button"
-            onClick={() => handleNavigate('public')}
-            className="flex items-center gap-2.5 text-base font-bold tracking-tight text-zinc-950 dark:text-white whitespace-nowrap shrink-0"
-          >
-            <img
-              src="/assets/aistudio/Logo-square_c1450035.png"
-              alt="Neethi"
-              referrerPolicy="no-referrer"
-              className="h-7 w-7 rounded object-cover"
-            />
-            <span>{t.brand}</span>
-          </button>
+        <div className="mx-auto max-w-[1600px] px-3 sm:px-6 pt-2.5 pb-1.5">
+          <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2">
+            {/* Left Balance Spacer */}
+            <div className="hidden sm:flex items-center text-[11px] font-medium text-zinc-500 truncate">
+              {t.tagline}
+            </div>
+            <div className="sm:hidden" />
 
-          {/* Zone 2: Navigation Links (Public Tier | Premium Tier) */}
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-zinc-600 dark:text-zinc-400">
+            {/* Centered Enlarged Logo & Name */}
+            <button
+              type="button"
+              onClick={() => handleNavigate('public')}
+              className="flex items-center justify-center gap-2.5 px-2 py-1 text-zinc-950 dark:text-white whitespace-nowrap"
+            >
+              <img
+                src="/assets/aistudio/Logo-square_c1450035.png"
+                alt="Neethi"
+                referrerPolicy="no-referrer"
+                className="h-9 w-9 sm:h-10 sm:w-10 rounded-lg object-cover border border-zinc-200 dark:border-zinc-800 shadow-xs"
+              />
+              <span className="text-lg sm:text-xl font-extrabold tracking-tight">{t.brand}</span>
+            </button>
+
+            {/* Right: Bell Notifications + App Menu Button */}
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                data-bell-trigger="true"
+                onClick={() => setBellOpen((prev) => !prev)}
+                aria-label="Open notifications panel"
+                aria-expanded={bellOpen}
+                className={`relative inline-flex h-10 w-10 items-center justify-center rounded-lg border transition-colors ${
+                  bellOpen
+                    ? 'border-zinc-950 bg-zinc-950 text-white dark:border-white dark:bg-white dark:text-zinc-950'
+                    : 'border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-900'
+                }`}
+              >
+                <Bell className="h-4 w-4" />
+                {unreadNotificationsCount > 0 && (
+                  <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-red-600 px-1 text-[10px] font-bold text-white">
+                    {unreadNotificationsCount}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setBellOpen(false);
+                  setMenuTab('general');
+                  setMenuOpen(true);
+                }}
+                className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-zinc-950 dark:bg-white px-3.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90 whitespace-nowrap"
+              >
+                <Menu className="h-3.5 w-3.5" />
+                <span>Menu</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Centered Public Tier | Premium Tier Tabs Directly Under Centered Logo */}
+          <nav
+            aria-label="Primary Tier Switcher"
+            className="mt-1.5 flex items-center justify-center gap-6 sm:gap-10 border-t border-zinc-100 dark:border-zinc-900 pt-1.5 text-xs sm:text-sm font-medium text-zinc-600 dark:text-zinc-400"
+          >
             {(
               [
-                ['public', t.navPublic],
-                ['pro', t.navPro],
+                ['public', t.navPublic, <Scale className="h-3.5 w-3.5 shrink-0" />],
+                ['pro', t.navPro, <Briefcase className="h-3.5 w-3.5 shrink-0" />],
               ] as const
-            ).map(([key, label]) => (
+            ).map(([key, label, icon]) => (
               <button
                 key={key}
                 type="button"
                 onClick={() => handleNavigate(key)}
-                className={`py-1 transition-colors whitespace-nowrap shrink-0 hover:text-zinc-950 dark:hover:text-white ${
+                className={`inline-flex items-center gap-1.5 py-1.5 px-2 transition-colors whitespace-nowrap shrink-0 hover:text-zinc-950 dark:hover:text-white ${
                   route === key
-                    ? 'border-b-2 border-zinc-950 font-semibold text-zinc-950 dark:border-white dark:text-white'
+                    ? 'border-b-2 border-zinc-950 font-bold text-zinc-950 dark:border-white dark:text-white'
                     : ''
                 }`}
               >
-                {label}
+                {icon}
+                <span>{label}</span>
               </button>
             ))}
           </nav>
-
-          {/* Zone 3: Standalone Bell Notification Panel + App Menu Button */}
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              data-bell-trigger="true"
-              onClick={() => setBellOpen((prev) => !prev)}
-              aria-label="Open notifications panel"
-              aria-expanded={bellOpen}
-              className={`relative inline-flex h-9 w-9 items-center justify-center rounded-lg border transition-colors ${
-                bellOpen
-                  ? 'border-zinc-950 bg-zinc-950 text-white dark:border-white dark:bg-white dark:text-zinc-950'
-                  : 'border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-900'
-              }`}
-            >
-              <Bell className="h-4 w-4" />
-              {unreadNotificationsCount > 0 && (
-                <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-red-600 px-1 text-[10px] font-bold text-white">
-                  {unreadNotificationsCount}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setBellOpen(false);
-                setMenuTab('general');
-                setMenuOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-950 dark:bg-white px-3.5 py-1.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90 whitespace-nowrap"
-            >
-              <Menu className="h-3.5 w-3.5" />
-              <span>Menu</span>
-            </button>
-          </div>
         </div>
       </header>
 
-      {/* Utility Strip: Language Switch, Live Synced Calendar & Time, PWA, Theme, Log Out */}
+      {/* Utility Strip: Language Switch, Live Synced Calendar & Time, PWA, Theme */}
       <div className="border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 no-print">
-        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-4 py-2 md:px-6">
+        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2.5 px-3 py-2 sm:px-6">
           <div className="flex items-center gap-3 flex-wrap">
             <div className="flex items-center gap-1 rounded-lg bg-zinc-100 dark:bg-zinc-800 p-0.5">
               {(
@@ -361,20 +422,29 @@ const NeethiShell: React.FC = () => {
       )}
 
       {/* Main Content View */}
-      {route === 'pro' ? (
-        <PremiumShowcaseWorkspace requestedSection={proSectionRequest} />
-      ) : (
-        <PublicWorkspace
-          activeSubTab="areas"
-          resumeMatter={resumeMatter}
-          onClearResumeMatter={() => setResumeMatter(null)}
-          deletedMatterId={deletedMatterId}
-          onClearDeletedMatter={() => setDeletedMatterId(null)}
-        />
-      )}
+      <div className="pb-20 md:pb-6">
+        {route === 'pro' ? (
+          <PremiumShowcaseWorkspace
+            requestedSection={proSectionRequest}
+            onReturnToPublic={() => handleNavigate('public')}
+          />
+        ) : (
+          <PublicWorkspace
+            activeSubTab="areas"
+            resumeMatter={resumeMatter}
+            onClearResumeMatter={() => setResumeMatter(null)}
+            deletedMatterId={deletedMatterId}
+            onClearDeletedMatter={() => setDeletedMatterId(null)}
+          />
+        )}
+      </div>
 
       {/* Standalone User Notification Panel (separate from Menu Drawer) */}
-      <NotificationPanel open={bellOpen} onClose={() => setBellOpen(false)} />
+      <NotificationPanel
+        open={bellOpen}
+        onClose={() => setBellOpen(false)}
+        onNavigateNotification={handleNavigateNotification}
+      />
 
       {/* Application Menu Drawer (retains merged Notifications tab inside Menu) */}
       <AppMenuDrawer
@@ -390,10 +460,14 @@ const NeethiShell: React.FC = () => {
           setProSectionRequest(sectionKey);
           setRoute('pro');
         }}
+        onNavigateNotification={handleNavigateNotification}
       />
 
+      {/* Floating Responsive AI Assistant (Neethi AI / Neethi AI Pro) */}
+      <ChatbotWidget tier={route === 'pro' ? 'premium' : 'public'} />
+
       {/* Mobile Bottom Navigation */}
-      <nav className="fixed bottom-0 left-0 right-0 z-40 grid h-14 grid-cols-2 border-t border-zinc-200 dark:border-zinc-800 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md md:hidden no-print">
+      <nav className="fixed bottom-0 left-0 right-0 z-30 grid h-14 grid-cols-2 border-t border-zinc-200 dark:border-zinc-800 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md md:hidden no-print">
         {(
           [
             ['public', t.navPublic, <Scale className="h-4 w-4" />],
@@ -409,7 +483,7 @@ const NeethiShell: React.FC = () => {
             }`}
           >
             {icon}
-            <span className="truncate max-w-[78px]">{label}</span>
+            <span className="truncate max-w-[120px]">{label}</span>
           </button>
         ))}
       </nav>

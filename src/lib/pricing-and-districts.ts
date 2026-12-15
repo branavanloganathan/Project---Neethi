@@ -1,5 +1,7 @@
 export type BillingCycle = 'monthly' | 'half_year' | 'annual';
 
+export const PUBLIC_DOC_FEE_LKR = 299;
+
 export type PrimaryDeskCode = 'practice' | 'corporate' | 'banking' | 'adr' | 'study';
 
 export type AddonCode =

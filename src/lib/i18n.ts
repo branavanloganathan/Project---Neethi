@@ -47,7 +47,8 @@ export const UI_TEXT: Record<Lang, Record<string, string>> = {
     menuAbout: 'About Neethi',
     menuHistory: 'Complaint History',
     menuDownloads: 'Downloads Vault',
-    menuTokens: 'Queries & Receipts Wallet',
+    menuSubscription: 'Subscription & Billings',
+    menuTokens: 'User Queries',
     menuNotifications: 'Notifications',
     menuHelp: 'Help & Report Inaccuracy',
 
@@ -56,7 +57,7 @@ export const UI_TEXT: Record<Lang, Record<string, string>> = {
     win1Title: '1. Ask Your Question',
     win2Title: '2. Legality (Know Your Right)',
     win3Title: '3. Recommend Action',
-    win4Title: '4. Documentation & LKR 500 Fee',
+    win4Title: '4. Documentation Process',
     win5Title: '5. Complaint Document Pack',
     win6Title: '6. Filing Pathway (Online / Offline)',
     win7Title: '7. Track & Follow-Up',
@@ -81,11 +82,11 @@ export const UI_TEXT: Record<Lang, Record<string, string>> = {
     faqRecommendedTab: 'Recommended by Neethi',
     translatingNotice: 'Translating legal analysis into selected language...',
     courtOnlyNotice:
-      'Court-Only Legal Area: This matter proceeds directly through Sri Lankan courts and enrolled BASL attorneys or the Legal Aid Commission. No administrative document generation or LKR 500 fee applies.',
+      'Court-Only Legal Area: This matter proceeds directly through Sri Lankan courts and enrolled BASL attorneys or the Legal Aid Commission. No administrative document generation or LKR 299 fee applies.',
 
     selectArea: 'Ask Your Question Under Sri Lankan Law',
     askPlaceholder:
-      'Describe what happened clearly (e.g., employer withheld final salary, defective product warranty refused, unlawful arrest, land boundary encroachment)...',
+      'Describe what happened clearly (Example: employer withheld final salary, defective product warranty refused, unlawful arrest, land boundary encroachment)...',
     askButton: 'Analyze Under Sri Lankan Law',
     analyzing: 'Classifying Legal Area & Checking Verified Statutes...',
     tokensRemaining: 'Public Inquiries: Unlimited & Free',
@@ -99,8 +100,9 @@ export const UI_TEXT: Record<Lang, Record<string, string>> = {
     flagWrong: 'Report Wrong Answer',
     findAttorneyTitle: 'Verified BASL Attorneys & Legal Aid Centres',
     blurredHint:
-      'All public legal queries and filling forms are free without query limits. A single LKR 500 fixed charge per complaint unlocks ALL official documents for verification and filing (auto-refunded if generation fails).',
-    unlockBtn: 'Pay LKR 500 & Generate Complaint Document Pack',
+      'All public legal queries and filling forms are free without query limits. A single LKR 299 fixed charge per complaint (or LKR 0 for active Premium Tier subscribers) unlocks ALL official documents for verification and filing (auto-refunded if generation fails).',
+    unlockBtn: 'Pay LKR 299 & Generate Complaint Document Pack',
+    unlockFreeProBtn: 'Generate Document Pack Free (Premium Subscriber Waiver)',
     unlockedAlreadyBtn: 'Regenerate Complaint Document Pack',
     onlinePathwayTitle: 'Online Submission Dispatch',
     offlinePathwayTitle: 'Offline Submission Mode',
@@ -162,7 +164,8 @@ export const UI_TEXT: Record<Lang, Record<string, string>> = {
     menuAbout: 'Neethi පිළිබඳව',
     menuHistory: 'පැමිණිලි ඉතිහාසය',
     menuDownloads: 'බාගැනීම් ගබඩාව',
-    menuTokens: 'විමසුම් සහ රිසිට්පත්',
+    menuSubscription: 'දායකත්ව සහ බිල්පත්',
+    menuTokens: 'පරිශීලක විමසුම්',
     menuNotifications: 'දැනුම්දීම්',
     menuHelp: 'උදව් සහ වැරදි වාර්තා',
 
@@ -170,7 +173,7 @@ export const UI_TEXT: Record<Lang, Record<string, string>> = {
     win1Title: '1. ගැටලුව විමසන්න',
     win2Title: '2. නීතිමය තත්ත්වය (ඔබේ අයිතිය)',
     win3Title: '3. නිර්දේශිත ක්‍රියාමාර්ගය',
-    win4Title: '4. ලේඛන සහ රු. 500 ගාස්තුව',
+    win4Title: '4. ලේඛන ක්‍රියාවලිය',
     win5Title: '5. පැමිණිලි ලේඛන කට්ටලය',
     win6Title: '6. ගොනු කිරීමේ මාර්ගය (Online / Offline)',
     win7Title: '7. පසු විපරම සහ හිමිකම් ලබා ගැනීම',
@@ -195,7 +198,7 @@ export const UI_TEXT: Record<Lang, Record<string, string>> = {
     faqRecommendedTab: 'Neethi නිර්දේශිත ප්‍රශ්න',
     translatingNotice: 'තෝරාගත් භාෂාවට නීති විශ්ලේෂණය පරිවර්තනය කරමින්...',
     courtOnlyNotice:
-      'අධිකරණ ක්‍රියාමාර්ග පමණි: මෙම ගැටලුව සඳහා රු. 500 ලේඛන ගාස්තු හෝ අධිකාරි ලිපි කට්ටල නොමැති අතර, සෘජුවම BASL නීතිඥවරුන් සහ නීති ආධාර වෙත යොමු කෙරේ.',
+      'අධිකරණ ක්‍රියාමාර්ග පමණි: මෙම ගැටලුව සඳහා රු. 299 ලේඛන ගාස්තු හෝ අධිකාරි ලිපි කට්ටල නොමැති අතර, සෘජුවම BASL නීතිඥවරුන් සහ නීති ආධාර වෙත යොමු කෙරේ.',
 
     selectArea: 'ශ්‍රී ලංකා නීතිය යටතේ ගැටලුව විමසන්න',
     askPlaceholder: 'සිදුවූ දේ පැහැදිලිව විස්තර කරන්න (උදා: වැටුප් නොගෙවීම, වගකීම් ප්‍රතික්ෂේප කිරීම, ඉඩම් ආරවුල්)...',
@@ -212,8 +215,9 @@ export const UI_TEXT: Record<Lang, Record<string, string>> = {
     flagWrong: 'වැරදි පිළිතුරක් වාර්තා කරන්න',
     findAttorneyTitle: 'සත්‍යාපිත BASL නීතිඥවරු සහ නීති ආධාර මධ්‍යස්ථාන',
     blurredHint:
-      'මහජන නීති විමසුම් සහ පෝරම පිරවීම සීමාවකින් තොරව නොමිලේ. එක් පැමිණිල්ලක් සඳහා එක් වරක් රු. 500 ගෙවීමෙන් එම පැමිණිල්ලට අදාළ සියලුම නිල ලේඛන විවෘත වේ.',
-    unlockBtn: 'රු. 500 ගෙවා සියලු ලේඛන සකසන්න',
+      'මහජන නීති විමසුම් සහ පෝරම පිරවීම සීමාවකින් තොරව නොමිලේ. එක් පැමිණිල්ලක් සඳහා එක් වරක් රු. 299 ගෙවීමෙන් (සක්‍රිය Premium ග්‍රාහකයින්ට රු. 0) සියලුම නිල ලේඛන විවෘත වේ.',
+    unlockBtn: 'රු. 299 ගෙවා සියලු ලේඛන සකසන්න',
+    unlockFreeProBtn: 'නිල ලේඛන නොමිලේ සකසන්න (Premium වරප්‍රසාදය)',
     unlockedAlreadyBtn: 'ලේඛන කට්ටලය යළි සකසන්න',
     onlinePathwayTitle: 'Online මාර්ගය - නිල අධිකාරි ගොනු කිරීම',
     offlinePathwayTitle: 'Offline ගොනු කිරීමේ ක්‍රමය',
@@ -274,7 +278,8 @@ export const UI_TEXT: Record<Lang, Record<string, string>> = {
     menuAbout: 'Neethi பற்றி',
     menuHistory: 'முறைப்பாட்டு வரலாறு',
     menuDownloads: 'பதிவிறக்கங்கள்',
-    menuTokens: 'கேள்விகள் & ரசீதுகள்',
+    menuSubscription: 'சந்தா & கட்டணங்கள்',
+    menuTokens: 'பயனர் கேள்விகள்',
     menuNotifications: 'அறிவிப்புகள்',
     menuHelp: 'உதவி & பிழை புகார்',
 
@@ -282,7 +287,7 @@ export const UI_TEXT: Record<Lang, Record<string, string>> = {
     win1Title: '1. உங்கள் கேள்வியைக் கேளுங்கள்',
     win2Title: '2. சட்ட நிலை (உங்கள் உரிமை)',
     win3Title: '3. பரிந்துரைக்கப்பட்ட நடவடிக்கை',
-    win4Title: '4. ஆவணங்கள் & ரூ. 500 கட்டணம்',
+    win4Title: '4. ஆவணத் தயாரிப்பு செயல்முறை',
     win5Title: '5. முறைப்பாட்டு ஆவணத் தொகுப்பு',
     win6Title: '6. தாக்கல் வழி (Online / Offline)',
     win7Title: '7. கண்காணிப்பு & பின்தொடர்தல்',
@@ -307,7 +312,7 @@ export const UI_TEXT: Record<Lang, Record<string, string>> = {
     faqRecommendedTab: 'Neethi பரிந்துரைத்த கேள்விகள்',
     translatingNotice: 'தேர்ந்தெடுக்கப்பட்ட மொழிக்கு சட்டப் பகுப்பாய்வு மொழிபெயர்க்கப்படுகிறது...',
     courtOnlyNotice:
-      'நீதிமன்ற வழக்கு மட்டும்: இவ்விவகாரத்திற்கு ஆவணத் தொகுப்பு அல்லது ரூ. 500 கட்டணம் இல்லை; நேரடியாக BASL வழக்கறிஞர்கள் மற்றும் சட்ட உதவி நிலையங்களுக்கு வழிநடத்தப்படும்.',
+      'நீதிமன்ற வழக்கு மட்டும்: இவ்விவகாரத்திற்கு ஆவணத் தொகுப்பு அல்லது ரூ. 299 கட்டணம் இல்லை; நேரடியாக BASL வழக்கறிஞர்கள் மற்றும் சட்ட உதவி நிலையங்களுக்கு வழிநடத்தப்படும்.',
 
     selectArea: 'இலங்கைச் சட்டத்தின் கீழ் உங்கள் கேள்வியைக் கேளுங்கள்',
     askPlaceholder: 'நடந்ததைத் தெளிவாக விவரிக்கவும் (எ.கா: சம்பளம் நிறுத்தப்பட்டது, பொருள் உத்தரவாதம் மறுக்கப்பட்டது, காணிப் பிரச்சினை)...',
@@ -324,8 +329,9 @@ export const UI_TEXT: Record<Lang, Record<string, string>> = {
     flagWrong: 'தவறான பதிலைப் புகாரளிக்கவும்',
     findAttorneyTitle: 'உறுதிப்படுத்தப்பட்ட BASL வழக்கறிஞர்கள் & சட்ட உதவி நிலையங்கள்',
     blurredHint:
-      'பொதுக் கேள்விகள் மற்றும் படிவம் நிரப்புதல் வரம்பின்றி இலவசம். ஒரு முறைப்பாட்டிற்கு ஒரு தடவை ரூ. 500 செலுத்தினால் அனைத்து அதிகாரப்பூர்வ ஆவணங்களும் உருவாக்கப்படும்.',
-    unlockBtn: 'ரூ. 500 செலுத்தி ஆவணத் தொகுப்பை உருவாக்கவும்',
+      'பொதுக் கேள்விகள் மற்றும் படிவம் நிரப்புதல் வரம்பின்றி இலவசம். ஒரு முறைப்பாட்டிற்கு ரூ. 299 (செயலில் உள்ள Premium சந்தாதாரர்களுக்கு ரூ. 0) செலுத்தினால் அனைத்து அதிகாரப்பூர்வ ஆவணங்களும் உருவாக்கப்படும்.',
+    unlockBtn: 'ரூ. 299 செலுத்தி ஆவணத் தொகுப்பை உருவாக்கவும்',
+    unlockFreeProBtn: 'ஆவணத் தொகுப்பை இலவசமாக உருவாக்கவும் (Premium சலுகை)',
     unlockedAlreadyBtn: 'ஆவணத் தொகுப்பை மீண்டும் உருவாக்கவும்',
     onlinePathwayTitle: 'Online வழி - அதிகாரப்பூர்வ தாக்கல்',
     offlinePathwayTitle: 'Offline தாக்கல் முறை',

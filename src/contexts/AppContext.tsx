@@ -46,6 +46,7 @@ export interface UserProfile {
     paymentMethod?: string;
     status: string;
     failureReason?: string;
+    metadataJson?: Record<string, unknown> | null;
     createdAt: string;
   }>;
 }
@@ -57,6 +58,7 @@ export interface AppNotification {
   title: string;
   body: string;
   kind: string;
+  actionTarget?: string;
   isRead: boolean;
   createdAt: string;
 }

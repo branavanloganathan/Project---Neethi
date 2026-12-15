@@ -394,6 +394,7 @@ export const notifications = pgTable('notifications', {
   title: text('title').notNull(),
   body: text('body').notNull(),
   kind: text('kind').notNull().default('pathway_update'),
+  actionTarget: text('action_target').default(''),
   isRead: boolean('is_read').notNull().default(false),
   createdAt: timestamp('created_at').defaultNow(),
 });
@@ -406,11 +407,12 @@ export const paymentTransactions = pgTable('payment_transactions', {
   matterId: integer('matter_id').references(() => matters.id, { onDelete: 'set null' }),
   purpose: text('purpose').notNull(), // 'public_doc_attempt' | 'premium_subscription'
   attemptNumber: integer('attempt_number').notNull().default(1),
-  amountLkr: integer('amount_lkr').notNull().default(500),
+  amountLkr: integer('amount_lkr').notNull().default(299),
   gatewayRef: text('gateway_ref').notNull().unique(),
   paymentMethod: text('payment_method').notNull().default('card'), // 'card' | 'lankaqr' | 'wallet'
   status: text('status').notNull().default('paid'), // 'pending' | 'paid' | 'refunded' | 'failed'
   failureReason: text('failure_reason').default(''),
+  metadataJson: jsonb('metadata_json').$type<Record<string, unknown>>().default({}),
   createdAt: timestamp('created_at').defaultNow(),
 });
 
@@ -584,11 +586,25 @@ export const proDeskSessions = pgTable('pro_desk_sessions', {
   createdAt: timestamp('created_at').defaultNow(),
 });
 
+export const assistantMessages = pgTable('assistant_messages', {
+  id: serial('id').primaryKey(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  tier: text('tier').notNull().default('public'), // 'public' | 'premium'
+  language: text('language').notNull().default('en'),
+  role: text('role').notNull(), // 'user' | 'assistant'
+  messageText: text('message_text').notNull(),
+  isOffScope: boolean('is_off_scope').notNull().default(false),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
 export const usersRelations = relations(users, ({ many }) => ({
   matters: many(matters),
   chamberCases: many(chamberCases),
   uploads: many(userUploads),
   proDeskSessions: many(proDeskSessions),
+  assistantMessages: many(assistantMessages),
 }));
 
 export const primaryLegislationRelations = relations(primaryLegislation, ({ many }) => ({

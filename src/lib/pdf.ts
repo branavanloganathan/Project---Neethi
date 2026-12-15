@@ -168,7 +168,7 @@ function finalizeFooters(pages: HTMLCanvasElement[], refLabel: string, preserveA
   });
 }
 
-async function buildTrilingualPdf(params: {
+async function buildTrilingualPdfCanvases(params: {
   fileName: string;
   title: string;
   subtitle: string;
@@ -176,7 +176,7 @@ async function buildTrilingualPdf(params: {
   footerRef?: string;
   preserveAppOrRef?: boolean;
   sections: PdfSection[];
-}): Promise<{ pdf: jsPDF; finalName: string; pageCount: number }> {
+}): Promise<{ pages: HTMLCanvasElement[]; finalName: string; pageCount: number }> {
   if (typeof document !== 'undefined' && 'fonts' in document) {
     await document.fonts.ready;
   }
@@ -224,6 +224,22 @@ async function buildTrilingualPdf(params: {
   pages.push(current.canvas);
   finalizeFooters(pages, params.footerRef || params.subtitle, preserve);
 
+  const cleanName = params.fileName.replace(/neethi-/gi, '').replace(/\s+/g, '-');
+  const finalName = cleanName.endsWith('.pdf') ? cleanName : `${cleanName}.pdf`;
+  return { pages, finalName, pageCount: pages.length };
+}
+
+async function buildTrilingualPdf(params: {
+  fileName: string;
+  title: string;
+  subtitle: string;
+  dateLine?: string;
+  footerRef?: string;
+  preserveAppOrRef?: boolean;
+  sections: PdfSection[];
+}): Promise<{ pdf: jsPDF; finalName: string; pageCount: number }> {
+  const { pages, finalName, pageCount } = await buildTrilingualPdfCanvases(params);
+
   const pdf = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4' });
   const pdfW = pdf.internal.pageSize.getWidth();
   const pdfH = pdf.internal.pageSize.getHeight();
@@ -234,9 +250,7 @@ async function buildTrilingualPdf(params: {
     pdf.addImage(imgData, 'JPEG', 0, 0, pdfW, pdfH, undefined, 'FAST');
   });
 
-  const cleanName = params.fileName.replace(/neethi-/gi, '').replace(/\s+/g, '-');
-  const finalName = cleanName.endsWith('.pdf') ? cleanName : `${cleanName}.pdf`;
-  return { pdf, finalName, pageCount: pages.length };
+  return { pdf, finalName, pageCount };
 }
 
 export async function downloadTrilingualPdf(params: {
@@ -250,6 +264,35 @@ export async function downloadTrilingualPdf(params: {
 }) {
   const { pdf, finalName } = await buildTrilingualPdf(params);
   pdf.save(finalName);
+}
+
+/**
+ * Renders crisp multi-page A4 PNG preview sheets from the exact trilingual PDF canvas
+ * so the in-app Document Pack "View" modal displays every page cleanly inside the
+ * existing window without browser plugin or iframe sandbox failures.
+ */
+export async function renderOfficialDocumentPdfPreviewImages(params: {
+  fileName: string;
+  heading: string;
+  subHeading: string;
+  content: string;
+}): Promise<{ pageImages: string[]; fileName: string; pageCount: number }> {
+  const { pages, finalName, pageCount } = await buildTrilingualPdfCanvases({
+    fileName: params.fileName,
+    title: params.heading,
+    subtitle: params.subHeading,
+    dateLine: `Date: ${getLiveFormattedStamp()}`,
+    footerRef: params.subHeading,
+    preserveAppOrRef: false,
+    sections: [
+      {
+        heading: '',
+        body: params.content,
+      },
+    ],
+  });
+  const pageImages = pages.map((c) => c.toDataURL('image/png'));
+  return { pageImages, fileName: finalName, pageCount };
 }
 
 /**

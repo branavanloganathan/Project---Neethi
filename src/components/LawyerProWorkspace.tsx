@@ -904,7 +904,7 @@ export const LawyerProWorkspace: React.FC = () => {
                     type="text"
                     value={province}
                     onChange={(e) => setProvince(e.target.value)}
-                    placeholder="Province (e.g., Western)"
+                    placeholder="Province (Example: Western)"
                     className="rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent px-3 py-2"
                   />
                   <label className="space-y-1">

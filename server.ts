@@ -6,6 +6,7 @@ import { and, desc, eq, gte, ilike, or, sql } from 'drizzle-orm';
 import { createServer as createViteServer } from 'vite';
 import { db } from './src/db/index.ts';
 import {
+  assistantMessages,
   caseEvidence,
   caseReports,
   caseWitnesses,
@@ -39,6 +40,7 @@ import {
   toSafeUserDto,
 } from './src/db/users.ts';
 import {
+  askScopedChatbot,
   askSecondBrain,
   askStudentAssistant,
   explainLegalDictionaryTerm,
@@ -50,6 +52,7 @@ import {
   heuristicAreaClassify,
   lookupDistrictBaslAttorneys,
   queryUploadedDocumentRAG,
+  refreshLiveSriLankaLegalNews,
   regenerateSinglePublicDoc,
   runPremiumDeskAssist,
   summarizeUploadedDocument,
@@ -58,8 +61,11 @@ import {
   type TranslatablePublicSectionsPayload,
 } from './src/lib/gemini.ts';
 import {
+  ADDON_CATALOG,
   ADDON_PRICES_LKR,
   BILLING_CYCLES,
+  PRIMARY_DESK_CATALOG,
+  PUBLIC_DOC_FEE_LKR,
   computePlanTotals,
   getSubscriptionStatus,
   isValidAddonCode,
@@ -301,6 +307,7 @@ app.post('/api/auth/register', async (req, res) => {
       title: `Welcome ${created.firstName}!`,
       body: 'Your Neethi account is verified and ready. Public Tier inquiries are unlimited and free.',
       kind: 'welcome',
+      actionTarget: 'public:home',
     });
 
     const token = signNeethiToken(created.uid, created.email);
@@ -420,6 +427,7 @@ app.get('/api/me', requireAuth, async (req: AuthRequest, res) => {
             title: 'Subscription Expired - Renew Premium Modules',
             body: `Your ${BILLING_CYCLES[subStatus.cycle].labelEn} plan expired on ${subStatus.expiresAtIso.slice(0, 10)}. Renew in Premium Tier to restore your active Primary Desks and Add-ons.`,
             kind: 'subscription_expiry_expired',
+            actionTarget: 'menu:subscription',
           });
         }
       } else if (subStatus.isExpiringSoon) {
@@ -440,6 +448,7 @@ app.get('/api/me', requireAuth, async (req: AuthRequest, res) => {
             title: `Subscription Expiring in ${subStatus.daysRemaining} Day(s)`,
             body: `Your ${BILLING_CYCLES[subStatus.cycle].labelEn} subscription (${subStatus.activeDesks.length} desk(s), ${subStatus.activeAddons.length} add-on(s)) expires on ${subStatus.expiresAtIso.slice(0, 10)}. Renew early to avoid interruption.`,
             kind: 'subscription_expiry',
+            actionTarget: 'menu:subscription',
           });
         }
       }
@@ -704,6 +713,57 @@ app.post('/api/public/ask', optionalAuth, async (req: AuthRequest, res) => {
     const caseRows = await db.select().from(caseReports);
     const actNumberById = new globalThis.Map(lawRows.map((l) => [l.id, l.actNumber]));
 
+    // Narrow retrieved context strictly to predicted legal area & query keywords to keep prompt concise & prevent API timeouts
+    const queryWords = Array.from(
+      new Set(
+        query
+          .toLowerCase()
+          .split(/[^a-z0-9\u0D80-\u0DFF\u0B80-\u0BFF]+/)
+          .filter((w) => w.length >= 3)
+      )
+    );
+    const areaTokens = [
+      defaultArea.nameEn.toLowerCase(),
+      defaultArea.areaSlug.replace(/-/g, ' '),
+      ...(defaultArea.primaryStatutes || []).map((s) => s.toLowerCase()),
+    ];
+
+    const scoreMatch = (text: string): number => {
+      const hay = text.toLowerCase();
+      let score = 0;
+      for (const stat of areaTokens) {
+        if (stat.length >= 4 && hay.includes(stat.slice(0, 14))) score += 4;
+      }
+      for (const word of queryWords) {
+        if (hay.includes(word)) score += 2;
+      }
+      return score;
+    };
+
+    const selectedLaws = [...lawRows]
+      .map((l) => ({ row: l, score: scoreMatch(`${l.actNumber} ${l.titleEn} ${l.summaryEn}`) }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 8)
+      .map((x) => x.row);
+
+    const selectedLawIds = new Set(selectedLaws.map((l) => l.id));
+    const selectedProvisions = [...provisionRows]
+      .map((p) => ({
+        row: p,
+        score:
+          (selectedLawIds.has(p.legislationId) ? 5 : 0) +
+          scoreMatch(`${p.provisionNumber} ${p.titleEn} ${p.textEn}`),
+      }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 10)
+      .map((x) => x.row);
+
+    const selectedCases = [...caseRows]
+      .map((c) => ({ row: c, score: scoreMatch(`${c.legalArea} ${c.caseName} ${c.heldEn}`) }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 6)
+      .map((x) => x.row);
+
     const result = await askSecondBrain({
       query: query.trim(),
       areaTitle: getFieldByLang(defaultArea as unknown as Record<string, unknown>, 'name', lang),
@@ -715,20 +775,20 @@ app.post('/api/public/ask', optionalAuth, async (req: AuthRequest, res) => {
         courtOnly: a.courtOnly,
         supportsMonetaryClaim: a.supportsMonetaryClaim,
       })),
-      retrievedLaws: lawRows.map((l) => ({
+      retrievedLaws: selectedLaws.map((l) => ({
         title: getFieldByLang(l as unknown as Record<string, unknown>, 'title', lang),
         actNumber: l.actNumber,
         summary: getFieldByLang(l as unknown as Record<string, unknown>, 'summary', lang),
         dateChecked: l.dateChecked,
       })),
-      retrievedProvisions: provisionRows.map((p) => ({
+      retrievedProvisions: selectedProvisions.map((p) => ({
         actNumber: actNumberById.get(p.legislationId) || `Statute #${p.legislationId}`,
         provisionNumber: p.provisionNumber,
         title: getFieldByLang(p as unknown as Record<string, unknown>, 'title', lang),
         text: getFieldByLang(p as unknown as Record<string, unknown>, 'text', lang),
         effectiveFrom: p.effectiveFrom,
       })),
-      retrievedCases: caseRows.map((c) => ({
+      retrievedCases: selectedCases.map((c) => ({
         citation: c.citation,
         caseName: c.caseName,
         held: getFieldByLang(c as unknown as Record<string, unknown>, 'held', lang),
@@ -739,12 +799,7 @@ app.post('/api/public/ask', optionalAuth, async (req: AuthRequest, res) => {
         authorityName: getFieldByLang(defaultArea as unknown as Record<string, unknown>, 'authorityName', lang),
         authorityContact: defaultArea.authorityContact,
         deadlineRule: getFieldByLang(defaultArea as unknown as Record<string, unknown>, 'deadlineRule', lang),
-        statutes: Array.from(
-          new Set([
-            ...(defaultArea.primaryStatutes || []),
-            ...allAreas.flatMap((a) => a.primaryStatutes || []),
-          ])
-        ).slice(0, 24),
+        statutes: Array.from(new Set(defaultArea.primaryStatutes || [])).slice(0, 12),
       },
       imageBase64,
       imageMimeType,
@@ -1011,6 +1066,17 @@ app.post('/api/public/wrong-answer', optionalAuth, async (req: AuthRequest, res)
         reason: reason || 'Inaccurate or incomplete statutory reference',
       })
       .returning();
+
+    if (req.user?.uid) {
+      await db.insert(notifications).values({
+        userUid: req.user.uid,
+        title: 'User Query & Feedback Recorded',
+        body: `Accuracy feedback logged under "${areaSlug || 'general'}" and visible in User Queries.`,
+        kind: 'user_query',
+        actionTarget: 'menu:queries',
+      });
+    }
+
     res.json({ flagged: true, id: row.id });
   } catch (error) {
     console.error('wrong-answer error:', error);
@@ -1018,7 +1084,54 @@ app.post('/api/public/wrong-answer', optionalAuth, async (req: AuthRequest, res)
   }
 });
 
-// ---------------- PUBLIC MATTERS & LKR 500 PAY-PER-ATTEMPT GATE ----------------
+app.get('/api/queries', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const [userMatters, accuracyFlags, assistantRows] = await Promise.all([
+      db
+        .select({
+          id: matters.id,
+          trackingRef: matters.trackingRef,
+          areaSlug: matters.areaSlug,
+          language: matters.language,
+          title: matters.title,
+          enquiryText: matters.enquiryText,
+          status: matters.status,
+          appRating: matters.appRating,
+          appRatingFeedback: matters.appRatingFeedback,
+          outcomeNotes: matters.outcomeNotes,
+          createdAt: matters.createdAt,
+          updatedAt: matters.updatedAt,
+          completedAt: matters.completedAt,
+        })
+        .from(matters)
+        .where(eq(matters.userUid, uid))
+        .orderBy(desc(matters.updatedAt))
+        .limit(40),
+      db
+        .select()
+        .from(wrongAnswerFlags)
+        .where(eq(wrongAnswerFlags.userUid, uid))
+        .orderBy(desc(wrongAnswerFlags.createdAt))
+        .limit(30),
+      db
+        .select({ id: assistantMessages.id })
+        .from(assistantMessages)
+        .where(eq(assistantMessages.userUid, uid)),
+    ]);
+
+    res.json({
+      matters: userMatters,
+      accuracyFlags,
+      assistantCount: assistantRows.length,
+    });
+  } catch (error) {
+    console.error('GET /api/queries error:', error);
+    res.status(500).json({ error: 'Failed to load user queries and feedback.' });
+  }
+});
+
+// ---------------- PUBLIC MATTERS & LKR 299 PAY-PER-ATTEMPT GATE ----------------
 
 app.get('/api/matters', requireAuth, async (req: AuthRequest, res) => {
   try {
@@ -1207,6 +1320,7 @@ app.patch('/api/matters/:id', requireAuth, async (req: AuthRequest, res) => {
         title: 'Filing Pathway Updated',
         body: `Complaint switched to the ${pathwayMode === 'online' ? 'Online' : 'Offline'} filing pathway.`,
         kind: 'pathway_update',
+        actionTarget: 'matter:6',
       });
     }
 
@@ -1308,6 +1422,7 @@ app.post('/api/public/matters/:id/end-action', requireAuth, async (req: AuthRequ
       title: 'Inquiry Saved to History',
       body: 'Your legal rights analysis has been saved under Complaint History.',
       kind: 'info_completed',
+      actionTarget: 'matter:2',
     });
 
     res.json(updated);
@@ -1484,6 +1599,13 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
       );
       const gatewayRef = `PRO-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
+      const paymentCategory =
+        totals.primaryDesks.length > 0 && totals.addons.length > 0
+          ? 'primary_and_secondary'
+          : totals.primaryDesks.length > 0
+            ? 'primary'
+            : 'secondary';
+
       const [tx] = await db
         .insert(paymentTransactions)
         .values({
@@ -1495,6 +1617,20 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
           gatewayRef,
           paymentMethod,
           status: 'paid',
+          metadataJson: {
+            category: paymentCategory,
+            cycle: selectedCycle,
+            primaryDesks: totals.primaryDesks,
+            addons: totals.addons,
+            desksSubtotalLkr: totals.desksSubtotalLkr,
+            addonsSubtotalLkr: totals.addonsSubtotalLkr,
+            deskNames: totals.primaryDesks.map(
+              (code) => PRIMARY_DESK_CATALOG.find((d) => d.id === code)?.nameEn || code
+            ),
+            addonNames: totals.addons.map(
+              (code) => ADDON_CATALOG.find((a) => a.id === code)?.nameEn || code
+            ),
+          },
         })
         .returning();
 
@@ -1518,6 +1654,7 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
         title: `Subscription Activated - ${BILLING_CYCLES[selectedCycle].labelEn} (${totals.totalLkr.toLocaleString()} LKR)`,
         body: `Active through ${expiresAt.toISOString().slice(0, 10)} - ${totals.primaryDesks.length} Primary Desk(s) (LKR ${totals.desksSubtotalLkr.toLocaleString()}) and ${totals.addons.length} Add-on(s) (LKR ${totals.addonsSubtotalLkr.toLocaleString()}). Ref: ${gatewayRef}.`,
         kind: 'premium_activation',
+        actionTarget: 'menu:subscription',
       });
 
       return res.json({
@@ -1554,9 +1691,14 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
     }
 
     const alreadyUnlocked = Boolean(existingMatter?.documentUnlocked);
+    const subStatus = req.dbUser ? getSubscriptionStatus(req.dbUser) : null;
+    const isProWaiver = Boolean(subStatus?.isEntitled);
+    const effectiveFeeLkr = alreadyUnlocked || isProWaiver ? 0 : PUBLIC_DOC_FEE_LKR;
     const gatewayRef = alreadyUnlocked
       ? `UNLOCKED-${existingMatter!.trackingRef}`
-      : `PH-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+      : isProWaiver
+        ? `PROFREE-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`
+        : `PH-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
     let txRecord: typeof paymentTransactions.$inferSelect | null = null;
 
@@ -1574,10 +1716,15 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
           matterId: matterId || null,
           purpose: 'public_doc_attempt',
           attemptNumber: prior.length + 1,
-          amountLkr: 500,
+          amountLkr: effectiveFeeLkr,
           gatewayRef,
-          paymentMethod,
+          paymentMethod: isProWaiver ? 'premium_waiver' : paymentMethod,
           status: 'paid',
+          metadataJson: {
+            category: 'public',
+            feeWaivedByPremium: isProWaiver,
+            matterTitle: existingMatter?.title || areaSlug || 'Public Complaint Pack',
+          },
         })
         .returning();
       txRecord = tx;
@@ -1630,7 +1777,9 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
             stage: 'docs_unlocked',
             label: alreadyUnlocked
               ? 'Complaint Document Pack Regenerated'
-              : 'LKR 500 Paid - Full Document Pack Ready for Verification',
+              : isProWaiver
+                ? 'Premium Subscriber Waiver (LKR 0) - Full Document Pack Ready'
+                : `LKR ${PUBLIC_DOC_FEE_LKR} Paid - Full Document Pack Ready for Verification`,
             note: `${docPack.length} official documents prepared in Complaint Document Pack.`,
             timestamp: new Date().toISOString(),
             source: 'system',
@@ -1658,14 +1807,16 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
           userUid: uid,
           matterId: existingMatter.id,
           title: 'Complaint Document Pack Ready',
-          body: `${docPack.length} official documents prepared. Verify every document before downloading or filing.`,
+          body: `${docPack.length} official documents prepared${isProWaiver ? ' (LKR 0 Premium subscriber waiver)' : ''}. Verify every document before downloading or filing.`,
           kind: 'payment_unlock',
+          actionTarget: 'matter:5',
         });
       }
 
       return res.json({
         transaction: txRecord,
         alreadyUnlocked,
+        feeWaivedByPremium: isProWaiver,
         matter: updatedMatter,
         docPack,
         documentText: primaryDraftText,
@@ -1680,20 +1831,24 @@ app.post('/api/payments/checkout', requireAuth, async (req: AuthRequest, res) =>
           .where(eq(paymentTransactions.id, txRecord.id))
           .returning();
 
-        if (existingMatter) {
+        if (existingMatter && effectiveFeeLkr > 0) {
           await db.insert(notifications).values({
             userUid: uid,
             matterId: existingMatter.id,
             title: 'Auto-Refund Logged',
-            body: `LKR 500 payment (${gatewayRef}) was automatically marked REFUNDED because document generation failed.`,
+            body: `LKR ${effectiveFeeLkr} payment (${gatewayRef}) was automatically marked REFUNDED because document generation failed.`,
             kind: 'refund',
+            actionTarget: 'menu:subscription',
           });
         }
 
         return res.status(geminiErrorStatus(genErr)).json({
-          error: `Document drafting could not be completed (${reason}). Your LKR 500 payment (${gatewayRef}) has been automatically marked REFUNDED.`,
+          error:
+            effectiveFeeLkr > 0
+              ? `Document drafting could not be completed (${reason}). Your LKR ${effectiveFeeLkr} payment (${gatewayRef}) has been automatically marked REFUNDED.`
+              : `Document drafting could not be completed (${reason}). Please retry in a few seconds.`,
           transaction: refundedTx,
-          refunded: true,
+          refunded: effectiveFeeLkr > 0,
         });
       }
       return res.status(geminiErrorStatus(genErr)).json({ error: reason, refunded: false });
@@ -1895,6 +2050,7 @@ app.post('/api/public/matters/:id/dispatch-email', requireAuth, async (req: Auth
       title: 'Complaint Dispatched',
       body: `Sent to ${toEmail.trim()} via ${dispatchMode === 'gmail_oauth' ? 'Gmail' : 'Reply-To Courier'}. Follow-up tracking is now active.`,
       kind: 'dispatch',
+      actionTarget: 'matter:7',
     });
 
     res.json({ dispatched: true, matter: updated });
@@ -1982,6 +2138,7 @@ app.post('/api/public/matters/:id/dispatch-channel', requireAuth, async (req: Au
       title: `${channel === 'whatsapp' ? 'WhatsApp' : 'Portal'} Dispatch Logged`,
       body: cleanDash(label),
       kind: 'dispatch',
+      actionTarget: 'matter:7',
     });
 
     res.json({ dispatched: true, matter: updated });
@@ -2060,6 +2217,7 @@ app.post('/api/public/matters/:id/check-gmail-replies', requireAuth, async (req:
         title: 'New Authority Gmail Reply',
         body: latestSnippet || 'Authority replied to your dispatched complaint email.',
         kind: 'gmail_reply',
+        actionTarget: 'matter:7',
       });
     }
 
@@ -2130,6 +2288,7 @@ app.post('/api/public/matters/:id/milestone', requireAuth, async (req: AuthReque
       title: label.trim(),
       body: note.trim() || `Complaint status updated to ${nextStatus || stage}.`,
       kind: 'milestone',
+      actionTarget: 'matter:7',
     });
 
     res.json(updated);
@@ -2195,6 +2354,7 @@ app.post('/api/public/matters/:id/complete', requireAuth, async (req: AuthReques
       title: `Complaint Closed (${starRating}/5 Stars)`,
       body: 'Your complaint summary and history remain available anytime under Complaint History.',
       kind: 'completed',
+      actionTarget: 'matter:8',
     });
 
     res.json(updated);
@@ -2452,6 +2612,174 @@ app.get('/api/news', async (req, res) => {
   } catch (error) {
     console.error('/api/news error:', error);
     res.status(500).json({ error: 'Failed to load Legal News.' });
+  }
+});
+
+app.post('/api/news/refresh', optionalAuth, async (req, res) => {
+  try {
+    await initCorpusOnce();
+    const kind = req.body?.kind === 'trending' ? 'trending' : 'news';
+    const existingRows = await db.select().from(legalNews).where(eq(legalNews.kind, kind));
+    const corpusHints = existingRows.map((r) => `${r.slug}: ${r.titleEn}`);
+    const drafts = await refreshLiveSriLankaLegalNews(kind, corpusHints);
+    for (const item of drafts) {
+      await db
+        .insert(legalNews)
+        .values(item)
+        .onConflictDoUpdate({
+          target: legalNews.slug,
+          set: {
+            kind: item.kind,
+            publishedDate: item.publishedDate,
+            titleEn: item.titleEn,
+            titleSi: item.titleSi,
+            titleTa: item.titleTa,
+            summaryEn: item.summaryEn,
+            summarySi: item.summarySi,
+            summaryTa: item.summaryTa,
+            impactEn: item.impactEn,
+            impactSi: item.impactSi,
+            impactTa: item.impactTa,
+            linkedCitation: item.linkedCitation,
+            sourceUrl: item.sourceUrl,
+          },
+        });
+    }
+    const updatedRows = await db.select().from(legalNews).where(eq(legalNews.kind, kind));
+    res.json({ refreshedCount: drafts.length, items: updatedRows });
+  } catch (error) {
+    console.error('POST /api/news/refresh error:', error);
+    res.status(geminiErrorStatus(error)).json({
+      error: error instanceof Error ? error.message : 'Unable to refresh live Sri Lankan legal feed.',
+    });
+  }
+});
+
+// ---------------- SCOPED AI CHATBOT (NEETHI AI & NEETHI AI PRO) ----------------
+
+app.get('/api/assistant/history', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const tier = req.query.tier === 'premium' ? 'premium' : 'public';
+    const rows = await db
+      .select()
+      .from(assistantMessages)
+      .where(and(eq(assistantMessages.userUid, uid), eq(assistantMessages.tier, tier)))
+      .orderBy(assistantMessages.createdAt)
+      .limit(40);
+    res.json(rows);
+  } catch (error) {
+    console.error('GET /api/assistant/history error:', error);
+    res.status(500).json({ error: 'Failed to load assistant chat history.' });
+  }
+});
+
+app.delete('/api/assistant/history', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const tier = req.query.tier === 'premium' ? 'premium' : 'public';
+    await db
+      .delete(assistantMessages)
+      .where(and(eq(assistantMessages.userUid, uid), eq(assistantMessages.tier, tier)));
+    res.json({ cleared: true });
+  } catch (error) {
+    console.error('DELETE /api/assistant/history error:', error);
+    res.status(500).json({ error: 'Failed to clear assistant history.' });
+  }
+});
+
+app.post('/api/assistant/chat', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    await initCorpusOnce();
+    const uid = req.user!.uid;
+    const {
+      tier = 'public',
+      question,
+      language = 'en',
+    } = req.body as {
+      tier?: 'public' | 'premium';
+      question?: string;
+      language?: string;
+    };
+
+    if (!question?.trim() || question.trim().length < 2) {
+      return res.status(400).json({ error: 'Please enter a concise question.' });
+    }
+
+    const activeTier: 'public' | 'premium' = tier === 'premium' ? 'premium' : 'public';
+    const lang = ['en', 'si', 'ta'].includes(language) ? language : 'en';
+    const allAreas = await db.select().from(rightsMaps).orderBy(rightsMaps.sortOrder);
+    const subStatus = getSubscriptionStatus(req.dbUser || {});
+
+    const subscribedDesks =
+      activeTier === 'premium' && subStatus.isEntitled
+        ? subStatus.activeDesks.map(
+            (d) => PRIMARY_DESK_CATALOG.find((item) => item.id === d)?.nameEn || d
+          )
+        : [];
+    const subscribedAddons =
+      activeTier === 'premium' && subStatus.isEntitled
+        ? subStatus.activeAddons.map(
+            (a) => ADDON_CATALOG.find((item) => item.id === a)?.nameEn || a
+          )
+        : [];
+
+    const priorRows = await db
+      .select()
+      .from(assistantMessages)
+      .where(and(eq(assistantMessages.userUid, uid), eq(assistantMessages.tier, activeTier)))
+      .orderBy(desc(assistantMessages.createdAt))
+      .limit(6);
+
+    const historyForModel = [...priorRows].reverse().map((r) => ({
+      role: r.role,
+      text: r.messageText,
+    }));
+
+    const aiReply = await askScopedChatbot({
+      tier: activeTier,
+      language: lang,
+      question: question.trim(),
+      publicAreas: allAreas.map((a) => a.nameEn),
+      subscribedDesks,
+      subscribedAddons,
+      history: historyForModel,
+    });
+
+    const [userMsg] = await db
+      .insert(assistantMessages)
+      .values({
+        userUid: uid,
+        tier: activeTier,
+        language: lang,
+        role: 'user',
+        messageText: cleanDash(question.trim()),
+        isOffScope: false,
+      })
+      .returning();
+
+    const [assistantMsg] = await db
+      .insert(assistantMessages)
+      .values({
+        userUid: uid,
+        tier: activeTier,
+        language: lang,
+        role: 'assistant',
+        messageText: cleanDash(aiReply.reply),
+        isOffScope: aiReply.isOffScope,
+      })
+      .returning();
+
+    res.json({
+      userMessage: userMsg,
+      assistantMessage: assistantMsg,
+      isOffScope: aiReply.isOffScope,
+    });
+  } catch (error) {
+    console.error('POST /api/assistant/chat error:', error);
+    res.status(geminiErrorStatus(error)).json({
+      error: error instanceof Error ? error.message : 'Assistant service is temporarily unavailable.',
+    });
   }
 });
 
@@ -3400,6 +3728,16 @@ app.post('/api/pro/addons/activate', requireAuth, async (req: AuthRequest, res) 
         gatewayRef,
         paymentMethod: 'card',
         status: 'paid',
+        metadataJson: {
+          category: 'secondary',
+          cycle: activeCycle,
+          primaryDesks: [],
+          addons: [addonCode],
+          desksSubtotalLkr: 0,
+          addonsSubtotalLkr: price,
+          deskNames: [],
+          addonNames: [ADDON_CATALOG.find((a) => a.id === addonCode)?.nameEn || addonCode],
+        },
       });
 
       const startedAt = new Date();
@@ -3421,6 +3759,7 @@ app.post('/api/pro/addons/activate', requireAuth, async (req: AuthRequest, res) 
         title: `Standalone Add-on Activated (${BILLING_CYCLES[activeCycle].labelEn})`,
         body: `Add-on "${addonCode.replace(/_/g, ' ')}" unlocked for LKR ${price.toLocaleString()} (Ref: ${gatewayRef}). Valid until ${expiresAt.toISOString().slice(0, 10)}.`,
         kind: 'premium_activation',
+        actionTarget: 'menu:subscription',
       });
     } else if (action === 'deactivate' && currentDesks.length === 0 && nextAddons.length === 0) {
       updates.subscriptionTier = 'public';

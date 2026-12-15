@@ -1,9 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
   BookOpen,
+  Bot,
   Building2,
   Calculator,
   CheckCircle2,
+  Clock,
   CreditCard,
   Download,
   FileSearch,
@@ -14,15 +19,18 @@ import {
   Handshake,
   Landmark,
   Languages,
+  Library,
   Lock,
   MessageSquare,
   Newspaper,
+  RefreshCw,
   Send,
+  ShieldCheck,
   Sparkles,
   TrendingUp,
+  X,
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
-import { useLiveDateTime } from '../lib/datetime';
 import { UI_TEXT, type Lang } from '../lib/i18n';
 import { downloadOfficialDocumentPdf } from '../lib/pdf';
 import {
@@ -130,6 +138,7 @@ function tr(row: Record<string, unknown>, base: string, lang: Lang): string {
 
 type DeskId = PrimaryDeskCode;
 type StudyCat = 'books' | 'cases' | 'statutes' | 'assistant';
+type WizardWindow = 1 | 2 | 3 | 4;
 
 const ADDON_TO_PLUGIN_TAB: Record<AddonCode, ProPluginTab> = {
   doc_reader: 'rag-reader',
@@ -208,12 +217,34 @@ The Court of Appeal (Article 140) and Provincial High Courts (Article 154P(4)) i
   },
 ];
 
+function formatCountdown(targetIso: string | null | undefined, nowMs: number): {
+  expired: boolean;
+  days: number;
+  hours: number;
+  minutes: number;
+  seconds: number;
+} {
+  if (!targetIso) return { expired: true, days: 0, hours: 0, minutes: 0, seconds: 0 };
+  const diff = new Date(targetIso).getTime() - nowMs;
+  if (Number.isNaN(diff) || diff <= 0) {
+    return { expired: true, days: 0, hours: 0, minutes: 0, seconds: 0 };
+  }
+  const totalSecs = Math.floor(diff / 1000);
+  const days = Math.floor(totalSecs / 86400);
+  const hours = Math.floor((totalSecs % 86400) / 3600);
+  const minutes = Math.floor((totalSecs % 3600) / 60);
+  const seconds = totalSecs % 60;
+  return { expired: false, days, hours, minutes, seconds };
+}
+
 interface PremiumShowcaseWorkspaceProps {
   requestedSection?: string;
+  onReturnToPublic?: () => void;
 }
 
 export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> = ({
   requestedSection,
+  onReturnToPublic,
 }) => {
   const {
     lang,
@@ -224,7 +255,20 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
     refreshNotifications,
   } = useApp();
   const t = UI_TEXT[lang];
-  const liveClock = useLiveDateTime(lang);
+
+  const subStatus = getSubscriptionStatus(profile || {});
+  const isAnyDeskEntitled = subStatus.isEntitled && subStatus.activeDesks.length > 0;
+  const activeDeskSet = new Set(subStatus.isEntitled ? subStatus.activeDesks : []);
+  const activeAddonSet = new Set(subStatus.isEntitled ? subStatus.activeAddons : []);
+
+  // Wizard / Gate state: unsubscribed users start in the 4-Window Subscription Wizard
+  const [wizardOpen, setWizardOpen] = useState<boolean>(() => !subStatus.isEntitled);
+  const [wizardWindow, setWizardWindow] = useState<WizardWindow>(1);
+
+  // Expiry Countdown Popup state
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [expiryPopupDismissed, setExpiryPopupDismissed] = useState<boolean>(false);
+  const [ackBusy, setAckBusy] = useState<boolean>(false);
 
   const [cycle, setCycle] = useState<BillingCycle>('monthly');
   const [paymentMethod, setPaymentMethod] = useState<'card' | 'lankaqr' | 'wallet'>('card');
@@ -247,7 +291,7 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
   const [deskSessions, setDeskSessions] = useState<DeskSessionRow[]>([]);
   const [activeSession, setActiveSession] = useState<DeskSessionRow | null>(null);
 
-  // Study Desk state
+  // Study Desk & Free Library state
   const [studyCat, setStudyCat] = useState<StudyCat>('books');
   const [selectedBookId, setSelectedBookId] = useState<string>(STUDY_BOOKS[0].id);
   const [caseSeriesFilter, setCaseSeriesFilter] = useState<'ALL' | 'NLR' | 'SLR' | 'OTHER'>('ALL');
@@ -259,16 +303,21 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
     body: string;
   } | null>(null);
 
+  // Complimentary subscriber features switch ('feed' vs 'library')
+  const [complimentaryTab, setComplimentaryTab] = useState<'feed' | 'library'>('feed');
+  const [freeLibSubTab, setFreeLibSubTab] = useState<'cases' | 'statutes'>('cases');
+
   // Student AI Assistant state
   const [studentLevel, setStudentLevel] = useState('LL.B / Sri Lanka Law College');
   const [studentQuestion, setStudentQuestion] = useState('');
   const [studentBusy, setStudentBusy] = useState(false);
   const [studentError, setStudentError] = useState<string | null>(null);
 
-  // Add-on plugins & News state
+  // Add-on plugins & Live News state
   const [activeAddonTab, setActiveAddonTab] = useState<AddonCode>('doc_reader');
-  const [addonBusy, setAddonBusy] = useState(false);
   const [newsTab, setNewsTab] = useState<'news' | 'trending'>('news');
+  const [newsRefreshBusy, setNewsRefreshBusy] = useState(false);
+  const [newsRefreshMsg, setNewsRefreshMsg] = useState<string | null>(null);
   const [expandedNewsId, setExpandedNewsId] = useState<number | null>(null);
 
   // Public corpus caches
@@ -277,12 +326,7 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
   const [gazettes, setGazettes] = useState<GazetteRow[]>([]);
   const [news, setNews] = useState<NewsRow[]>([]);
 
-  const subStatus = getSubscriptionStatus(profile || {});
-  const isAnyDeskEntitled = subStatus.isEntitled && subStatus.activeDesks.length > 0;
-  const activeDeskSet = new Set(subStatus.isEntitled ? subStatus.activeDesks : []);
-  const activeAddonSet = new Set(subStatus.isEntitled ? subStatus.activeAddons : []);
-
-  const profileSyncSignature = `${profile?.uid || ''}|${profile?.premiumPlan || ''}|${JSON.stringify(profile?.activePrimaryDesksJson || [])}|${JSON.stringify(profile?.activeAddonsJson || [])}`;
+  const profileSyncSignature = `${profile?.uid || ''}|${profile?.premiumPlan || ''}|${subStatus.isEntitled ? '1' : '0'}|${JSON.stringify(profile?.activePrimaryDesksJson || [])}|${JSON.stringify(profile?.activeAddonsJson || [])}`;
 
   useEffect(() => {
     if (!profile) return;
@@ -291,14 +335,33 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
       setSelectedDesks(subStatus.activeDesks);
       setSelectedAddons(subStatus.activeAddons);
     }
+    if (!subStatus.isEntitled) {
+      setWizardOpen(true);
+    } else {
+      if (subStatus.activeDesks[0]) {
+        setActiveDesk((prev) => (subStatus.activeDesks.includes(prev) ? prev : subStatus.activeDesks[0]));
+      }
+      if (subStatus.activeAddons[0]) {
+        setActiveAddonTab((prev) =>
+          subStatus.activeAddons.includes(prev) ? prev : subStatus.activeAddons[0]
+        );
+      }
+    }
   }, [profileSyncSignature]);
 
-  // Respond to AppMenuDrawer / Renewal Banner section navigation
+  // Live 1-second timer for Expiration Countdown Popup
+  useEffect(() => {
+    if (!subStatus.showRenewalBanner || expiryPopupDismissed) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [subStatus.showRenewalBanner, expiryPopupDismissed]);
+
+  // Respond to AppMenuDrawer / Notification navigation
   useEffect(() => {
     if (!requestedSection) return;
     if (requestedSection === 'fee-builder') {
-      const el = document.getElementById('premium-fee-builder');
-      el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      setWizardOpen(true);
+      setWizardWindow(1);
     } else if (
       requestedSection === 'practice' ||
       requestedSection === 'corporate' ||
@@ -306,14 +369,21 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
       requestedSection === 'adr' ||
       requestedSection === 'study'
     ) {
+      setWizardOpen(!subStatus.isEntitled);
       setActiveDesk(requestedSection);
       const el = document.getElementById('premium-desks-section');
       el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     } else if (requestedSection === 'plugins') {
+      setWizardOpen(!subStatus.isEntitled);
       const el = document.getElementById('premium-plugins-section');
       el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else if (requestedSection === 'news') {
+      setWizardOpen(!subStatus.isEntitled);
+      setComplimentaryTab('feed');
+      const el = document.getElementById('premium-complimentary-section');
+      el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
-  }, [requestedSection]);
+  }, [requestedSection, subStatus.isEntitled]);
 
   // Reset default sub-sector & clear error when switching desk
   useEffect(() => {
@@ -378,12 +448,18 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
   const addons: Array<{
     id: AddonCode;
     icon: React.ReactNode;
+    targetAudience: Record<Lang, string>;
     name: Record<Lang, string>;
     desc: Record<Lang, string>;
   }> = [
     {
       id: 'doc_reader',
       icon: <FileSearch className="h-4 w-4" />,
+      targetAudience: {
+        en: 'Advocates, Researchers & Compliance Teams',
+        si: 'නීතිඥයින්, පර්යේෂකයින් සහ අනුකූලතා කණ්ඩායම්',
+        ta: 'வழக்கறிஞர்கள், ஆய்வாளர்கள் & இணக்கக் குழுக்கள்',
+      },
       name: {
         en: 'Legal Document Reader',
         si: 'නීති ලේඛන කියවනය',
@@ -398,6 +474,11 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
     {
       id: 'doc_generator',
       icon: <FileText className="h-4 w-4" />,
+      targetAudience: {
+        en: 'Counsel, Chambers & In-House Teams',
+        si: 'නීතිඥ මණ්ඩල සහ ආයතනික නීති කණ්ඩායම්',
+        ta: 'சட்ட ஆலோசகர்கள் & நிறுவன சட்டக் குழுக்கள்',
+      },
       name: {
         en: 'Legal Document Generator',
         si: 'නීති ලේඛන උත්පාදකය',
@@ -412,6 +493,11 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
     {
       id: 'phrase_translator',
       icon: <Languages className="h-4 w-4" />,
+      targetAudience: {
+        en: 'Multilingual Litigators & Students',
+        si: 'ත්‍රෛභාෂා නීතිඥයින් සහ සිසුන්',
+        ta: 'மும்மொழி வழக்கறிஞர்கள் & மாணவர்கள்',
+      },
       name: {
         en: 'Legal Translator',
         si: 'නීති පරිවර්තකය',
@@ -426,6 +512,11 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
     {
       id: 'doc_translator',
       icon: <Globe className="h-4 w-4" />,
+      targetAudience: {
+        en: 'Conveyancers, Banks & Bilingual Filings',
+        si: 'ඔප්පු සකසන්නන්, බැංකු සහ ද්විභාෂා ගොනු',
+        ta: 'ஆவணப் பதிவாளர்கள், வங்கிகள் & இருமொழி வழக்குகள்',
+      },
       name: {
         en: 'Legal Document Translator (PDF)',
         si: 'සම්පූර්ණ ලේඛන පරිවර්තකය (PDF)',
@@ -440,6 +531,11 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
     {
       id: 'legal_dictionary',
       icon: <BookOpen className="h-4 w-4" />,
+      targetAudience: {
+        en: 'Law College, LL.B & Practicing Bar',
+        si: 'නීති විද්‍යාල, LL.B සහ නීතිඥ ප්‍රජාව',
+        ta: 'சட்டக் கல்லூரி, LL.B & வழக்கறிஞர் சமூகம்',
+      },
       name: {
         en: 'Legal Dictionary',
         si: 'නීති ශබ්දකෝෂය',
@@ -553,14 +649,38 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
   const feeTotals = computePlanTotals(cycle, selectedDesks, selectedAddons);
   const canCheckout = feeTotals.primaryDesks.length > 0 || feeTotals.addons.length > 0;
 
-  const focusFeeBuilderForDesk = (deskId: PrimaryDeskCode) => {
-    setSelectedDesks((prev) => (prev.includes(deskId) ? prev : [...prev, deskId]));
-    document.getElementById('premium-fee-builder')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const openWizardAt = (win: WizardWindow, preselectDesk?: PrimaryDeskCode, preselectAddon?: AddonCode) => {
+    if (preselectDesk) {
+      setSelectedDesks((prev) => (prev.includes(preselectDesk) ? prev : [...prev, preselectDesk]));
+    }
+    if (preselectAddon) {
+      setSelectedAddons((prev) => (prev.includes(preselectAddon) ? prev : [...prev, preselectAddon]));
+    }
+    setWizardWindow(win);
+    setWizardOpen(true);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleAckExpiryNotice = async (openRenewalWizard?: boolean) => {
+    setAckBusy(true);
+    try {
+      await apiFetch('/api/me/ack-expiry-notice', { method: 'POST' });
+      await refreshProfile();
+    } catch {
+      // non-fatal
+    } finally {
+      setAckBusy(false);
+      setExpiryPopupDismissed(true);
+      if (openRenewalWizard) {
+        setWizardWindow(1);
+        setWizardOpen(true);
+      }
+    }
   };
 
   const handleActivatePlan = async () => {
     if (!canCheckout) {
-      setCheckoutStatusMsg('Select at least one Primary Desk or Add-on above to proceed.');
+      setCheckoutStatusMsg('Select at least one Primary Feature or Secondary Add-on to activate.');
       return;
     }
     setCheckoutBusy(true);
@@ -585,6 +705,14 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
       await refreshProfile();
       await refreshNotifications();
       await loadDeskSessions();
+      if (feeTotals.primaryDesks[0]) {
+        setActiveDesk(feeTotals.primaryDesks[0]);
+      }
+      if (feeTotals.addons[0]) {
+        setActiveAddonTab(feeTotals.addons[0]);
+      }
+      setExpiryPopupDismissed(true);
+      setWizardOpen(false);
       setCheckoutStatusMsg(
         `Subscription active (${BILLING_CYCLES[cycle].labelEn} - ${feeTotals.primaryDesks.length} Desk(s), ${feeTotals.addons.length} Add-on(s), Total LKR ${res.totalLkr.toLocaleString()}.00 - Expires ${res.subscriptionExpiresAt.slice(0, 10)} - Ref: ${res.transaction.gatewayRef}).`
       );
@@ -595,21 +723,25 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
     }
   };
 
-  const handleToggleSingleAddon = async (code: AddonCode) => {
-    setAddonBusy(true);
-    setCheckoutStatusMsg(null);
+  const handleRefreshLiveNews = async () => {
+    setNewsRefreshBusy(true);
+    setNewsRefreshMsg(null);
     try {
-      const action = activeAddonSet.has(code) ? 'deactivate' : 'activate';
-      await apiFetch('/api/pro/addons/activate', {
+      const data = await apiFetch<{ refreshedCount: number; items: NewsRow[] }>('/api/news/refresh', {
         method: 'POST',
-        body: JSON.stringify({ addonCode: code, action, cycle }),
+        body: JSON.stringify({ kind: newsTab }),
       });
-      await refreshProfile();
-      await refreshNotifications();
+      if (Array.isArray(data?.items)) {
+        setNews((prev) => [
+          ...prev.filter((row) => row.kind !== newsTab),
+          ...data.items,
+        ]);
+        setNewsRefreshMsg(`Updated ${data.refreshedCount} Sri Lankan ${newsTab === 'news' ? 'Legal News' : 'Trending'} items.`);
+      }
     } catch (err: unknown) {
-      setCheckoutStatusMsg(err instanceof Error ? err.message : 'Unable to update add-on status.');
+      setNewsRefreshMsg(err instanceof Error ? err.message : 'Unable to refresh live updates right now.');
     } finally {
-      setAddonBusy(false);
+      setNewsRefreshBusy(false);
     }
   };
 
@@ -617,7 +749,7 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
     e.preventDefault();
     setDeskError(null);
     if (!activeDeskSet.has(activeDesk)) {
-      setDeskError(`Activate "${currentDeskObj.title.en}" above to execute specialist desk workflows.`);
+      setDeskError(`"${currentDeskObj.title.en}" is locked. Open the Subscription Wizard to activate.`);
       return;
     }
     if (deskFacts.trim().length < 10) {
@@ -654,7 +786,7 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
     e.preventDefault();
     setStudentError(null);
     if (!activeDeskSet.has('study')) {
-      setStudentError('Activate the Legal Study Desk in the Fee Frame above to chat with the Student AI Assistant.');
+      setStudentError('Activate the Legal Study Desk in the Subscription Wizard to chat with the Student AI Assistant.');
       return;
     }
     if (studentQuestion.trim().length < 4) {
@@ -685,8 +817,7 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
   const greetingText = isFirstSignIn ? `Welcome ${firstName}!` : `Welcome Back ${firstName}!`;
 
   const currentDeskObj = desks.find((d) => d.id === activeDesk)!;
-  const currentDeskKey =
-    activeDesk === 'practice' ? 'practice_sim' : activeDesk;
+  const currentDeskKey = activeDesk === 'practice' ? 'practice_sim' : activeDesk;
   const filteredDeskSessions = deskSessions.filter((s) => s.deskType === currentDeskKey);
   const studentSessions = deskSessions.filter((s) => s.deskType === 'student_ai');
   const currentBook = STUDY_BOOKS.find((b) => b.id === selectedBookId) || STUDY_BOOKS[0];
@@ -704,695 +835,1713 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
   });
 
   const currentAddonObj = addons.find((a) => a.id === activeAddonTab)!;
+  const countdown = formatCountdown(subStatus.expiresAtIso, nowMs);
+  const showExpiryModal = subStatus.showRenewalBanner && !expiryPopupDismissed;
+
+  const billingLabel = (c: BillingCycle) =>
+    lang === 'si' ? BILLING_CYCLES[c].labelSi : lang === 'ta' ? BILLING_CYCLES[c].labelTa : BILLING_CYCLES[c].labelEn;
+
+  const freeAdditions = [
+    {
+      id: 'legal-news',
+      icon: <Newspaper className="h-5 w-5" />,
+      title: 'Legal News Channel (Sri Lanka)',
+      tag: 'Parliament · Amendments · Superior Court Judgments',
+      summary:
+        'Live curated Sri Lankan legislative bills, newly passed Parliamentary Acts, Gazette notifications, and landmark Supreme Court & Court of Appeal rulings.',
+    },
+    {
+      id: 'trending-topics',
+      icon: <TrendingUp className="h-5 w-5" />,
+      title: 'Trending Legal Topics (Sri Lanka)',
+      tag: 'Law Implementation · Arrests · Bails · Investigations',
+      summary:
+        'Operational briefings on real Sri Lankan law implementation, Magistrate & High Court bail orders, CID/FCID statutory inquiries, and enforcement trends.',
+    },
+    {
+      id: 'neethi-library',
+      icon: <Library className="h-5 w-5" />,
+      title: 'Neethi Library (Cases, Statutes & Gazettes)',
+      tag: 'NLR · SLR · Other Reports · Official PDF Exports',
+      summary:
+        'Full access to NLR, SLR & superior court case digests, Sri Lankan Statutes, and Ordinary & Extraordinary Gazettes with English, Sinhala & Tamil PDF exports.',
+    },
+    {
+      id: 'neethi-ai-pro',
+      icon: <Bot className="h-5 w-5" />,
+      title: 'Neethi AI Pro Assistant',
+      tag: 'Scoped Trilingual Legal Copilot',
+      summary:
+        'Floating trilingual assistant covering your subscribed Primary & Secondary features, all 12 Public Tier legal areas, and Neethi workflows.',
+    },
+    {
+      id: 'public-doc-waiver',
+      icon: <ShieldCheck className="h-5 w-5" />,
+      title: 'Public Documentation Waiver (LKR 0)',
+      tag: 'Complimentary While Premium Active',
+      summary:
+        'Standard LKR 299 Public Tier documentation & filing pack charges are automatically waived to LKR 0.00 across your active Premium subscription.',
+    },
+  ];
 
   return (
-    <main className="mx-auto max-w-[1360px] px-4 py-6 pb-24 md:px-6 space-y-6">
-      {/* Top Home Greeting & Live Status Banner */}
-      <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-950 text-white p-5 sm:p-6 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h1 className="text-xl sm:text-2xl font-bold tracking-tight">{greetingText}</h1>
-            <p className="text-xs sm:text-sm text-zinc-300 mt-0.5 max-w-3xl">{t.proSub}</p>
+    <main className="mx-auto w-full max-w-[1600px] overflow-x-hidden px-3 py-5 pb-24 sm:px-6 space-y-6">
+      {/* EXPIRATION COUNTDOWN / REMINDER MODAL POPUP */}
+      {showExpiryModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Subscription expiration reminder"
+        >
+          <div className="w-full max-w-lg rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 shrink-0">
+                  <AlertTriangle className="h-5 w-5" />
+                </span>
+                <div>
+                  <h2 className="text-base font-bold text-zinc-950 dark:text-white">
+                    {subStatus.isExpired
+                      ? 'Premium Subscription Expired'
+                      : 'Subscription Renewal Countdown'}
+                  </h2>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    {subStatus.isExpired
+                      ? 'Your Premium modules have reverted to Public Tier until renewed.'
+                      : 'Active Premium entitlements will revert to Public Tier at expiration.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={ackBusy}
+                onClick={() => handleAckExpiryNotice(false)}
+                aria-label="Close reminder"
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {!subStatus.isExpired && !countdown.expired ? (
+              <div className="grid grid-cols-4 gap-2 text-center">
+                {[
+                  ['Days', countdown.days],
+                  ['Hours', countdown.hours],
+                  ['Mins', countdown.minutes],
+                  ['Secs', countdown.seconds],
+                ].map(([lbl, val]) => (
+                  <div
+                    key={String(lbl)}
+                    className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 py-3"
+                  >
+                    <div className="text-xl font-bold font-mono tabular-nums text-zinc-950 dark:text-white">
+                      {String(val).padStart(2, '0')}
+                    </div>
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                      {lbl}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="rounded-xl border border-red-300 dark:border-red-900/70 bg-red-50 dark:bg-red-950/30 p-3.5 text-xs text-red-700 dark:text-red-300">
+                Expired on {subStatus.expiresAtIso?.slice(0, 10) || 'schedule'}. Renew any Primary Desk or Secondary Add-on to restore immediate access.
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              {onReturnToPublic && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExpiryPopupDismissed(true);
+                    onReturnToPublic();
+                  }}
+                  className="min-h-[44px] rounded-lg border border-zinc-300 dark:border-zinc-700 px-3.5 py-2 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                >
+                  Return to Public Tier
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={ackBusy}
+                onClick={() => handleAckExpiryNotice(false)}
+                className="min-h-[44px] rounded-lg border border-zinc-300 dark:border-zinc-700 px-3.5 py-2 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                Dismiss
+              </button>
+              <button
+                type="button"
+                disabled={ackBusy}
+                onClick={() => handleAckExpiryNotice(true)}
+                className="min-h-[44px] rounded-lg bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90"
+              >
+                Renew / Upgrade Plan
+              </button>
+            </div>
           </div>
-          <div className="flex flex-col items-end gap-1.5">
-            <span className="rounded border border-zinc-700 px-3 py-1 text-[11px] font-mono tabular-nums text-zinc-200">
-              {liveClock.fullStamp}
-            </span>
+        </div>
+      )}
+
+      {/* TOP WELCOME HERO (CLOCK REMOVED - ALREADY PINNED IN HEADER) */}
+      <section className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-950 text-white p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+          <div className="space-y-1">
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight">{greetingText}</h1>
+            <p className="text-xs sm:text-sm text-zinc-300 max-w-3xl">{t.proSub}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
             <span
-              className={`rounded px-2.5 py-0.5 text-[11px] font-mono tabular-nums font-semibold ${
+              className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-mono tabular-nums font-semibold ${
                 subStatus.isExpired
                   ? 'bg-red-600 text-white'
                   : subStatus.isEntitled
                     ? 'bg-white text-zinc-950'
-                    : 'border border-zinc-700 text-zinc-300'
+                    : 'border border-zinc-700 text-zinc-200'
               }`}
             >
-              {subStatus.isExpired
-                ? `Expired (${subStatus.expiresAtIso?.slice(0, 10) || ''}) - Renew Below`
-                : subStatus.isEntitled
-                  ? `Active (${BILLING_CYCLES[subStatus.cycle].labelEn}) - ${subStatus.activeDesks.length} Desk(s), ${subStatus.activeAddons.length} Add-on(s) - Until ${subStatus.expiresAtIso?.slice(0, 10) || ''}`
-                  : 'Select Primary Desks or Standalone Add-ons Below'}
+              <Clock className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                {subStatus.isExpired
+                  ? `Expired (${subStatus.expiresAtIso?.slice(0, 10) || ''})`
+                  : subStatus.isEntitled
+                    ? `Active (${billingLabel(subStatus.cycle)}) · ${subStatus.activeDesks.length} Desk(s) · ${subStatus.activeAddons.length} Add-on(s) · Until ${subStatus.expiresAtIso?.slice(0, 10) || ''}`
+                    : 'Subscription Required to Unlock Premium Desks'}
+              </span>
             </span>
+
+            {subStatus.isEntitled && (
+              <button
+                type="button"
+                onClick={() => setWizardOpen((v) => !v)}
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-zinc-800"
+              >
+                <Calculator className="h-3.5 w-3.5" />
+                <span>{wizardOpen ? 'Back to Active Workspace' : 'Modify / Upgrade Plan'}</span>
+              </button>
+            )}
+
+            {onReturnToPublic && (
+              <button
+                type="button"
+                onClick={onReturnToPublic}
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-zinc-700 px-3.5 py-2 text-xs font-semibold text-zinc-200 hover:bg-zinc-800"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Public Tier Home</span>
+              </button>
+            )}
           </div>
         </div>
+
+        {checkoutStatusMsg && (
+          <div className="rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-2.5 text-xs text-zinc-100">
+            {checkoutStatusMsg}
+          </div>
+        )}
       </section>
 
-      {/* 1. SUBSCRIPTION FEE FRAME (5 PRIMARY DESKS + 5 STANDALONE/BUNDLED ADD-ONS) */}
-      <section
-        id="premium-fee-builder"
-        className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 sm:p-6 space-y-5"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 dark:border-zinc-800 pb-4">
-          <div>
-            <h2 className="text-base font-bold text-zinc-950 dark:text-white">
-              Subscription Fee Frame - Modular Primary Desks & Add-ons
-            </h2>
-            <p className="text-xs text-zinc-500 mt-0.5">
-              Select individual Primary Desks below or purchase any Add-on standalone without a Primary Desk. Rates shown in LKR across Monthly (30d), Half an Year (180d), and Annual (365d).
-            </p>
+      {/* ========================================================================
+          4-WINDOW SUBSCRIPTION WIZARD (GATE WHEN UNSUBSCRIBED OR MODIFYING PLAN)
+         ======================================================================== */}
+      {(wizardOpen || !subStatus.isEntitled) && (
+        <section
+          id="premium-fee-builder"
+          className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 sm:p-6 space-y-6"
+        >
+          {/* Wizard Stepper Header */}
+          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 border-b border-zinc-200 dark:border-zinc-800 pb-4">
+            <div>
+              <h2 className="text-base sm:text-lg font-bold text-zinc-950 dark:text-white">
+                Neethi Premium 4-Window Subscription Builder
+              </h2>
+              <p className="text-xs text-zinc-500 mt-0.5">
+                Choose Primary Desks and/or standalone Secondary Add-ons. Selecting any billing cycle radio synchronizes your plan rate across all cards.
+              </p>
+            </div>
+            <div className="font-mono tabular-nums text-xs text-right bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-xl px-4 py-2">
+              <div className="text-[11px] text-zinc-500">
+                {billingLabel(cycle)} · {feeTotals.primaryDesks.length} Desk(s) + {feeTotals.addons.length} Add-on(s)
+              </div>
+              <div className="text-sm font-bold text-zinc-950 dark:text-white">
+                LKR {feeTotals.totalLkr.toLocaleString()}.00
+              </div>
+            </div>
           </div>
-          <div className="flex items-center gap-1 rounded-lg bg-zinc-100 dark:bg-zinc-800 p-1">
-            {(['monthly', 'half_year', 'annual'] as BillingCycle[]).map((c) => (
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+            {(
+              [
+                [1, '1. Primary Features'],
+                [2, '2. Secondary Features'],
+                [3, '3. Free Additional Features'],
+                [4, '4. Billing Summary & Pay'],
+              ] as const
+            ).map(([win, label]) => (
               <button
-                key={c}
+                key={win}
                 type="button"
-                onClick={() => setCycle(c)}
-                className={`rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
-                  cycle === c
-                    ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
-                    : 'text-zinc-600 dark:text-zinc-300'
+                onClick={() => setWizardWindow(win)}
+                className={`min-h-[44px] rounded-xl border px-3 py-2 text-xs font-bold transition-colors text-left sm:text-center ${
+                  wizardWindow === win
+                    ? 'border-zinc-950 bg-zinc-950 text-white dark:border-white dark:bg-white dark:text-zinc-950'
+                    : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/80'
                 }`}
               >
-                {lang === 'si'
-                  ? BILLING_CYCLES[c].labelSi
-                  : lang === 'ta'
-                    ? BILLING_CYCLES[c].labelTa
-                    : BILLING_CYCLES[c].labelEn}
+                {label}
               </button>
             ))}
           </div>
-        </div>
 
-        {/* Primary Features Matrix */}
-        <div className="space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-xs font-bold uppercase tracking-wider text-zinc-700 dark:text-zinc-300">
-              Primary Features (Select Individual Desks)
-            </div>
-            <div className="flex items-center gap-2 text-[11px]">
-              <button
-                type="button"
-                onClick={() => setSelectedDesks(desks.map((d) => d.id))}
-                className="rounded border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
-              >
-                Select All 5 Desks
-              </button>
-              <button
-                type="button"
-                onClick={() => setSelectedDesks([])}
-                className="rounded border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
-              >
-                Clear Desks (Add-on Only)
-              </button>
-            </div>
-          </div>
+          {/* WINDOW 1: PRIMARY FEATURES (5 VERTICAL CURVED RECTANGLES + 3 SYNC RADIO BILLING RECTANGLES) */}
+          {wizardWindow === 1 && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-zinc-950 dark:text-white">
+                    Window 1 - Primary Functional Legal Desks
+                  </h3>
+                  <p className="text-xs text-zinc-500">
+                    Select one or more sector desks below, or leave empty to subscribe to Secondary Add-ons standalone.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDesks(desks.map((d) => d.id))}
+                    className="min-h-[44px] rounded-xl border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    Select All 5 Desks
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDesks([])}
+                    className="min-h-[44px] rounded-xl border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    Clear Desks (Add-on Only)
+                  </button>
+                </div>
+              </div>
 
-          <div className="overflow-x-auto rounded-lg border border-zinc-200 dark:border-zinc-800">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 text-[11px] uppercase tracking-wider text-zinc-500">
-                <tr>
-                  <th className="px-3 py-2.5">Select</th>
-                  <th className="px-3 py-2.5">Primary Feature Desk</th>
-                  <th className={`px-3 py-2.5 text-right font-mono tabular-nums ${cycle === 'monthly' ? 'text-zinc-950 dark:text-white font-bold' : ''}`}>
-                    Monthly
-                  </th>
-                  <th className={`px-3 py-2.5 text-right font-mono tabular-nums ${cycle === 'half_year' ? 'text-zinc-950 dark:text-white font-bold' : ''}`}>
-                    Half an Year
-                  </th>
-                  <th className={`px-3 py-2.5 text-right font-mono tabular-nums ${cycle === 'annual' ? 'text-zinc-950 dark:text-white font-bold' : ''}`}>
-                    Annual
-                  </th>
-                  <th className="px-3 py-2.5 text-right">Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800">
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-4">
                 {desks.map((d) => {
-                  const checked = selectedDesks.includes(d.id);
-                  const owned = activeDeskSet.has(d.id);
+                  const isSelected = selectedDesks.includes(d.id);
+                  const isOwned = activeDeskSet.has(d.id);
                   const rates = PRIMARY_DESK_PRICES_LKR[d.id];
                   return (
-                    <tr
+                    <div
                       key={d.id}
-                      onClick={() => toggleDesk(d.id)}
-                      className={`cursor-pointer transition-colors ${
-                        checked
-                          ? 'bg-zinc-100/80 dark:bg-zinc-800/60'
-                          : 'hover:bg-zinc-50 dark:hover:bg-zinc-950/60'
+                      className={`rounded-2xl border p-5 flex flex-col justify-between gap-4 transition-colors hover:bg-zinc-100 dark:hover:bg-zinc-800/80 ${
+                        isSelected
+                          ? 'border-zinc-950 dark:border-white bg-zinc-50 dark:bg-zinc-950 shadow-sm'
+                          : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900'
                       }`}
                     >
-                      <td className="px-3 py-2.5">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleDesk(d.id)}
-                          onClick={(ev) => ev.stopPropagation()}
-                          aria-label={`Select ${d.title.en}`}
-                          className="h-4 w-4 accent-zinc-950 dark:accent-white"
-                        />
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <div className="font-bold text-zinc-950 dark:text-white flex items-center gap-1.5">
-                          {d.icon}
-                          <span>{d.title[lang]}</span>
+                      <div className="space-y-3">
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="flex h-10 w-10 items-center justify-center rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-800 text-zinc-950 dark:text-white shrink-0">
+                            {d.icon}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => toggleDesk(d.id)}
+                            className={`min-h-[40px] rounded-xl px-3 py-1.5 text-[11px] font-bold transition-colors ${
+                              isSelected
+                                ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                                : 'border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700'
+                            }`}
+                          >
+                            {isSelected ? 'Selected' : 'Select'}
+                          </button>
                         </div>
-                        <div className="text-[11px] text-zinc-500">{d.audience[lang]}</div>
-                      </td>
-                      <td className={`px-3 py-2.5 text-right font-mono tabular-nums ${cycle === 'monthly' ? 'font-bold text-zinc-950 dark:text-white' : 'text-zinc-500'}`}>
-                        LKR {rates.monthly.toLocaleString()}.00
-                      </td>
-                      <td className={`px-3 py-2.5 text-right font-mono tabular-nums ${cycle === 'half_year' ? 'font-bold text-zinc-950 dark:text-white' : 'text-zinc-500'}`}>
-                        LKR {rates.half_year.toLocaleString()}.00
-                      </td>
-                      <td className={`px-3 py-2.5 text-right font-mono tabular-nums ${cycle === 'annual' ? 'font-bold text-zinc-950 dark:text-white' : 'text-zinc-500'}`}>
-                        LKR {rates.annual.toLocaleString()}.00
-                      </td>
-                      <td className="px-3 py-2.5 text-right">
-                        {owned ? (
-                          <span className="inline-block rounded border border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 px-2 py-0.5 text-[10px] font-mono font-bold text-emerald-700 dark:text-emerald-300">
-                            ACTIVE
-                          </span>
-                        ) : (
-                          <span className="inline-block rounded border border-zinc-300 dark:border-zinc-700 px-2 py-0.5 text-[10px] font-mono text-zinc-500">
-                            {checked ? 'SELECTED' : 'OPTIONAL'}
-                          </span>
+
+                        <div>
+                          <div className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">
+                            {d.audience[lang]}
+                          </div>
+                          <h4 className="text-sm font-bold text-zinc-950 dark:text-white mt-0.5">
+                            {d.title[lang]}
+                          </h4>
+                          <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed mt-1.5">
+                            {d.desc[lang]}
+                          </p>
+                        </div>
+
+                        {isOwned && (
+                          <div className="text-[10px] font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                            CURRENTLY ACTIVE
+                          </div>
                         )}
-                      </td>
-                    </tr>
+                      </div>
+
+                      {/* 3 Stacked Horizontal Billing Rectangles with Synchronized Radios */}
+                      <div className="space-y-1.5 pt-2 border-t border-zinc-200 dark:border-zinc-800">
+                        {(['monthly', 'half_year', 'annual'] as BillingCycle[]).map((c) => (
+                          <label
+                            key={c}
+                            className={`flex min-h-[44px] cursor-pointer items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs transition-colors ${
+                              cycle === c
+                                ? 'border-zinc-950 dark:border-white bg-white dark:bg-zinc-900 font-bold text-zinc-950 dark:text-white'
+                                : 'border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/50 dark:hover:bg-zinc-800'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2">
+                              <input
+                                type="radio"
+                                name={`w1-cycle-${d.id}`}
+                                checked={cycle === c}
+                                onChange={() => setCycle(c)}
+                                className="h-4 w-4 accent-zinc-950 dark:accent-white"
+                              />
+                              <span>{billingLabel(c)}</span>
+                            </span>
+                            <span className="font-mono tabular-nums">
+                              LKR {rates[c].toLocaleString()}
+                            </span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
                   );
                 })}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        {/* Add-Ons Selector (Standalone or Bundled) + Checkout Bar */}
-        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <div className="text-xs font-bold flex items-center gap-1.5 text-zinc-950 dark:text-white">
-                <Calculator className="h-4 w-4" />
-                <span>Add-ons (Standalone or Bundled with Any Primary Desk)</span>
               </div>
-              <div className="text-[11px] font-mono tabular-nums text-zinc-500 mt-0.5">
-                Each Add-on: LKR 299.00 Monthly | LKR 1,299.00 Half an Year | LKR 2,499.00 Annual
-              </div>
-            </div>
-            <div className="text-right font-mono tabular-nums text-xs">
-              <div className="text-zinc-500">
-                Desks ({feeTotals.primaryDesks.length}): LKR {feeTotals.desksSubtotalLkr.toLocaleString()}.00 + Add-ons ({feeTotals.addons.length}): LKR {feeTotals.addonsSubtotalLkr.toLocaleString()}.00
-              </div>
-              <div className="text-base font-bold text-zinc-950 dark:text-white">
-                Payable Total ({BILLING_CYCLES[cycle].labelEn}): LKR {feeTotals.totalLkr.toLocaleString()}.00
-              </div>
-            </div>
-          </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
-            {addons.map((a) => {
-              const checked = selectedAddons.includes(a.id);
-              const owned = activeAddonSet.has(a.id);
-              const cycleRate = ADDON_PRICES_LKR[a.id][cycle];
-              return (
-                <label
-                  key={a.id}
-                  className={`flex flex-col justify-between gap-1.5 rounded-lg border p-3 text-xs cursor-pointer ${
-                    checked
-                      ? 'border-zinc-950 dark:border-white bg-white dark:bg-zinc-900'
-                      : 'border-zinc-200 dark:border-zinc-800 bg-white/70 dark:bg-zinc-900/40'
-                  }`}
-                >
-                  <div className="flex items-start gap-2">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleAddon(a.id)}
-                      className="mt-0.5 accent-zinc-950 dark:accent-white"
-                    />
-                    <span className="font-semibold leading-tight">{a.name[lang]}</span>
-                  </div>
-                  <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-zinc-500 pt-1 border-t border-zinc-100 dark:border-zinc-800">
-                    <span className="font-bold text-zinc-900 dark:text-zinc-200">
-                      LKR {cycleRate.toLocaleString()}.00
-                    </span>
-                    {owned && <span className="text-emerald-600 dark:text-emerald-400 font-bold">ACTIVE</span>}
-                  </div>
-                </label>
-              );
-            })}
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-            <div className="flex items-center gap-1.5">
-              {(['card', 'lankaqr', 'wallet'] as const).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => setPaymentMethod(m)}
-                  className={`rounded-md px-2.5 py-1 text-[11px] font-semibold uppercase ${
-                    paymentMethod === m
-                      ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
-                      : 'border border-zinc-300 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300'
-                  }`}
-                >
-                  {m}
-                </button>
-              ))}
-            </div>
-
-            <button
-              type="button"
-              disabled={checkoutBusy || !canCheckout}
-              onClick={handleActivatePlan}
-              className="inline-flex items-center gap-2 rounded-lg bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-mono tabular-nums font-semibold text-white dark:text-zinc-950 hover:opacity-90 disabled:opacity-50"
-            >
-              <CreditCard className="h-3.5 w-3.5" />
-              <span>
-                {checkoutBusy
-                  ? 'Activating...'
-                  : !canCheckout
-                    ? 'Select at least 1 Primary Desk or Add-on'
-                    : subStatus.isEntitled
-                      ? `Update Subscription (LKR ${feeTotals.totalLkr.toLocaleString()}.00)`
-                      : `Activate Selected Plan (LKR ${feeTotals.totalLkr.toLocaleString()}.00)`}
-              </span>
-            </button>
-          </div>
-
-          {checkoutStatusMsg && (
-            <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-3.5 py-2 text-xs text-zinc-800 dark:text-zinc-200">
-              {checkoutStatusMsg}
-            </div>
-          )}
-        </div>
-      </section>
-
-      {/* 2. FIVE PRIMARY FUNCTIONAL PREMIUM DESKS */}
-      <section
-        id="premium-desks-section"
-        className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 sm:p-6 space-y-5"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-base font-bold text-zinc-950 dark:text-white">5 Functional Primary Premium Desks</h2>
-            <p className="text-xs text-zinc-500 mt-0.5">
-              Each desk operates independently and generates official court or sector documents in English, Sinhala, or Tamil.
-            </p>
-          </div>
-          <span className="font-mono tabular-nums text-[11px] text-zinc-500">
-            {subStatus.activeDesks.length} of 5 Desks Unlocked
-          </span>
-        </div>
-
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-          {desks.map((d) => {
-            const deskOwned = activeDeskSet.has(d.id);
-            const deskPrice = PRIMARY_DESK_PRICES_LKR[d.id][cycle];
-            return (
-              <button
-                key={d.id}
-                type="button"
-                onClick={() => setActiveDesk(d.id)}
-                className={`rounded-lg border p-3 text-left transition-colors ${
-                  activeDesk === d.id
-                    ? 'border-zinc-950 bg-zinc-950 text-white dark:border-white dark:bg-white dark:text-zinc-950'
-                    : 'border-zinc-200 dark:border-zinc-800 hover:border-zinc-400'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-1 text-xs font-bold">
-                  <span className="flex items-center gap-1.5 truncate">
-                    {d.icon}
-                    <span className="truncate">{d.title[lang]}</span>
-                  </span>
-                </div>
-                <div className="mt-1 flex items-center justify-between text-[10px] font-mono tabular-nums opacity-85">
-                  <span className="truncate mr-1">{d.audience[lang]}</span>
-                  <span className="shrink-0 font-bold">
-                    {deskOwned ? 'ACTIVE' : `LKR ${deskPrice.toLocaleString()}`}
-                  </span>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-5 space-y-4">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <h3 className="text-base font-bold text-zinc-950 dark:text-white">{currentDeskObj.title[lang]}</h3>
-              <p className="text-xs text-zinc-500">{currentDeskObj.audience[lang]}</p>
-            </div>
-            {activeDesk === 'practice' && activeDeskSet.has('practice') && (
-              <div className="flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-1">
+              <div className="flex justify-end pt-2">
                 <button
                   type="button"
-                  onClick={() => setPracticeTab('simulator')}
-                  className={`rounded-md px-3 py-1.5 text-xs font-semibold ${
-                    practiceTab === 'simulator'
-                      ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
-                      : 'text-zinc-600 dark:text-zinc-300'
-                  }`}
+                  onClick={() => setWizardWindow(2)}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-zinc-950 dark:bg-white px-5 py-2.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90"
                 >
-                  Trial & Bench Rehearsal
+                  <span>Next: Secondary Features (Add-ons)</span>
+                  <ArrowRight className="h-4 w-4" />
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setPracticeTab('chamber')}
-                  className={`rounded-md px-3 py-1.5 text-xs font-semibold ${
-                    practiceTab === 'chamber'
-                      ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
-                      : 'text-zinc-600 dark:text-zinc-300'
-                  }`}
-                >
-                  Full Chamber, Advisor & Secretary Suite
-                </button>
-              </div>
-            )}
-          </div>
-
-          <p className="text-xs sm:text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed">
-            {currentDeskObj.desc[lang]}
-          </p>
-
-          {!activeDeskSet.has(activeDesk) ? (
-            <div className="rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-5 flex flex-wrap items-center justify-between gap-4">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2 text-xs font-bold text-zinc-950 dark:text-white">
-                  <Lock className="h-4 w-4" />
-                  <span>
-                    {subStatus.isExpired
-                      ? `Subscription Expired - Renew "${currentDeskObj.title[lang]}"`
-                      : `Activate "${currentDeskObj.title[lang]}"`}
-                  </span>
-                </div>
-                <p className="text-xs font-mono tabular-nums text-zinc-500">
-                  Monthly: LKR {PRIMARY_DESK_PRICES_LKR[activeDesk].monthly.toLocaleString()}.00 | Half an Year: LKR {PRIMARY_DESK_PRICES_LKR[activeDesk].half_year.toLocaleString()}.00 | Annual: LKR {PRIMARY_DESK_PRICES_LKR[activeDesk].annual.toLocaleString()}.00
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => focusFeeBuilderForDesk(activeDesk)}
-                className="rounded-lg bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90"
-              >
-                Select in Fee Frame & Checkout
-              </button>
-            </div>
-          ) : (
-            <>
-
-          {/* DESK 1A / 2 / 3 / 4: LIVE SPECIALIST LEGAL WORKSTATION */}
-          {((activeDesk === 'practice' && practiceTab === 'simulator') ||
-            activeDesk === 'corporate' ||
-            activeDesk === 'banking' ||
-            activeDesk === 'adr') && (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 pt-2">
-              <form
-                onSubmit={handleRunDeskAssist}
-                className="lg:col-span-5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 space-y-3"
-              >
-                <div>
-                  <label className="block text-xs font-semibold mb-1">Sector / Practice Module</label>
-                  <select
-                    value={deskSubSector}
-                    onChange={(e) => setDeskSubSector(e.target.value)}
-                    className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs"
-                  >
-                    {currentDeskObj.subSectors.map((opt) => (
-                      <option key={opt} value={opt}>
-                        {opt}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <input
-                    type="text"
-                    value={deskPartyA}
-                    onChange={(e) => setDeskPartyA(e.target.value)}
-                    placeholder={
-                      activeDesk === 'banking'
-                        ? 'Bank / Lender Name'
-                        : activeDesk === 'corporate'
-                          ? 'Company / Enterprise Name'
-                          : 'Party A / Petitioner'
-                    }
-                    className="rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs"
-                  />
-                  <input
-                    type="text"
-                    value={deskPartyB}
-                    onChange={(e) => setDeskPartyB(e.target.value)}
-                    placeholder={
-                      activeDesk === 'banking'
-                        ? 'Borrower / Mortgagor'
-                        : 'Counterparty / Respondent'
-                    }
-                    className="rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs"
-                  />
-                </div>
-
-                <input
-                  type="text"
-                  value={deskTitle}
-                  onChange={(e) => setDeskTitle(e.target.value)}
-                  placeholder="Matter Heading / Reference (optional)"
-                  className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs"
-                />
-
-                <textarea
-                  rows={5}
-                  value={deskFacts}
-                  onChange={(e) => setDeskFacts(e.target.value)}
-                  placeholder="Enter key chronological facts, contract terms, loan facility details, dispute amounts, or examination questions..."
-                  className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 p-3 text-xs"
-                />
-
-                {deskError && (
-                  <p className="text-xs text-red-600 dark:text-red-400">{deskError}</p>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={deskBusy}
-                  className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-zinc-950 dark:bg-white px-4 py-2.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90 disabled:opacity-60"
-                >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  <span>{deskBusy ? 'Generating Legal Work...' : 'Generate Official Desk Output'}</span>
-                </button>
-              </form>
-
-              <div className="lg:col-span-7 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-2">
-                  <span className="text-xs font-bold text-zinc-950 dark:text-white">
-                    Desk Output & Saved Sessions ({filteredDeskSessions.length})
-                  </span>
-                  {(activeSession && activeSession.deskType === currentDeskKey
-                    ? activeSession
-                    : filteredDeskSessions[0]) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const target =
-                          activeSession && activeSession.deskType === currentDeskKey
-                            ? activeSession
-                            : filteredDeskSessions[0];
-                        if (!target) return;
-                        downloadOfficialDocumentPdf({
-                          fileName: `${currentDeskKey}-${target.id}.pdf`,
-                          heading: target.title,
-                          subHeading: target.subSector || currentDeskObj.title[lang],
-                          refCode: target.subSector,
-                          content: target.responseText,
-                        });
-                      }}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-950 dark:bg-white px-3 py-1.5 text-[11px] font-semibold text-white dark:text-zinc-950"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      <span>Download Official PDF</span>
-                    </button>
-                  )}
-                </div>
-
-                {filteredDeskSessions.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {filteredDeskSessions.slice(0, 6).map((s) => {
-                      const selected =
-                        (activeSession?.id || filteredDeskSessions[0]?.id) === s.id;
-                      return (
-                        <button
-                          key={s.id}
-                          type="button"
-                          onClick={() => setActiveSession(s)}
-                          className={`rounded-md px-2.5 py-1 text-[11px] font-semibold ${
-                            selected
-                              ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
-                              : 'border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300'
-                          }`}
-                        >
-                          {s.title.slice(0, 32)}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                <pre className="min-h-[260px] max-h-[420px] overflow-y-auto whitespace-pre-wrap rounded-lg bg-zinc-50 dark:bg-zinc-950 p-4 font-sans text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
-                  {(activeSession && activeSession.deskType === currentDeskKey
-                    ? activeSession.responseText
-                    : filteredDeskSessions[0]?.responseText) ||
-                    'Submit facts on the left to run this specialist legal desk and download formatted official outputs.'}
-                </pre>
               </div>
             </div>
           )}
 
-          {/* DESK 1B: FULL LAWYER CHAMBER, ADVISOR & SECRETARY SUITE */}
-          {activeDesk === 'practice' && practiceTab === 'chamber' && (
-            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden">
-              <LawyerProWorkspace />
-            </div>
-          )}
-
-          {/* DESK 5: FUNCTIONAL LEGAL STUDY DESK (DIPLOMA TO PHD) */}
-          {activeDesk === 'study' && (
-            <div className="pt-4 border-t border-zinc-200 dark:border-zinc-800 space-y-4">
+          {/* WINDOW 2: SECONDARY FEATURES / ADD-ONS (5 VERTICAL CURVED RECTANGLES + SYNCED RADIOS) */}
+          {wizardWindow === 2 && (
+            <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-bold uppercase tracking-wider text-zinc-500">
-                  Neethi Student Library (Diploma to PhD) & Student AI Assistant
+                <div>
+                  <h3 className="text-sm font-bold text-zinc-950 dark:text-white">
+                    Window 2 - Secondary Features (Standalone or Bundled Add-ons)
+                  </h3>
+                  <p className="text-xs text-zinc-500">
+                    Each Add-on is purchasable standalone (with 0 Primary Desks) or bundled alongside Primary Desks. Billing cycle radio selection stays synchronized with Window 1.
+                  </p>
                 </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {(
-                    [
-                      ['books', 'Legal Books (SL & Foreign)'],
-                      ['cases', 'Case Laws (NLR, SLR, Other)'],
-                      ['statutes', 'Statutes, Gazettes & Circulars'],
-                      ['assistant', 'Student AI Assistant'],
-                    ] as const
-                  ).map(([id, lbl]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => setStudyCat(id)}
-                      className={`rounded-md px-3 py-1.5 text-xs font-semibold ${
-                        studyCat === id
-                          ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
-                          : 'border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900'
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedAddons(addons.map((a) => a.id))}
+                    className="min-h-[44px] rounded-xl border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    Select All 5 Add-ons
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedAddons([])}
+                    className="min-h-[44px] rounded-xl border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    Clear Add-ons
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-4">
+                {addons.map((a) => {
+                  const isSelected = selectedAddons.includes(a.id);
+                  const isOwned = activeAddonSet.has(a.id);
+                  const rates = ADDON_PRICES_LKR[a.id];
+                  return (
+                    <div
+                      key={a.id}
+                      className={`rounded-2xl border p-5 flex flex-col justify-between gap-4 transition-colors hover:bg-zinc-100 dark:hover:bg-zinc-800/80 ${
+                        isSelected
+                          ? 'border-zinc-950 dark:border-white bg-zinc-50 dark:bg-zinc-950 shadow-sm'
+                          : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900'
                       }`}
                     >
-                      {lbl}
+                      <div className="space-y-3">
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="flex h-10 w-10 items-center justify-center rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-800 text-zinc-950 dark:text-white shrink-0">
+                            {a.icon}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => toggleAddon(a.id)}
+                            className={`min-h-[40px] rounded-xl px-3 py-1.5 text-[11px] font-bold transition-colors ${
+                              isSelected
+                                ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                                : 'border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700'
+                            }`}
+                          >
+                            {isSelected ? 'Selected' : 'Select'}
+                          </button>
+                        </div>
+
+                        <div>
+                          <div className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">
+                            {a.targetAudience[lang]}
+                          </div>
+                          <h4 className="text-sm font-bold text-zinc-950 dark:text-white mt-0.5">
+                            {a.name[lang]}
+                          </h4>
+                          <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed mt-1.5">
+                            {a.desc[lang]}
+                          </p>
+                        </div>
+
+                        {isOwned && (
+                          <div className="text-[10px] font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                            CURRENTLY ACTIVE
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 3 Stacked Horizontal Billing Rectangles Synchronized to Window 1 */}
+                      <div className="space-y-1.5 pt-2 border-t border-zinc-200 dark:border-zinc-800">
+                        {(['monthly', 'half_year', 'annual'] as BillingCycle[]).map((c) => (
+                          <label
+                            key={c}
+                            className={`flex min-h-[44px] cursor-pointer items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs transition-colors ${
+                              cycle === c
+                                ? 'border-zinc-950 dark:border-white bg-white dark:bg-zinc-900 font-bold text-zinc-950 dark:text-white'
+                                : 'border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/50 dark:hover:bg-zinc-800'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2">
+                              <input
+                                type="radio"
+                                name={`w2-cycle-${a.id}`}
+                                checked={cycle === c}
+                                onChange={() => setCycle(c)}
+                                className="h-4 w-4 accent-zinc-950 dark:accent-white"
+                              />
+                              <span>{billingLabel(c)}</span>
+                            </span>
+                            <span className="font-mono tabular-nums">
+                              LKR {rates[c].toLocaleString()}
+                            </span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setWizardWindow(1)}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-zinc-300 dark:border-zinc-700 px-4 py-2 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                  <span>Back: Primary Features</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWizardWindow(3)}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-zinc-950 dark:bg-white px-5 py-2.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90"
+                >
+                  <span>Next: Free Additional Features</span>
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* WINDOW 3: COMPLIMENTARY FREE ADDITIONAL FEATURES */}
+          {wizardWindow === 3 && (
+            <div className="space-y-4">
+              <div>
+                <h3 className="text-sm font-bold text-zinc-950 dark:text-white">
+                  Window 3 - Included Free Additional Features (LKR 0.00)
+                </h3>
+                <p className="text-xs text-zinc-500">
+                  Every active Primary Desk or Secondary Add-on subscription unlocks these five Sri Lankan legal utilities at no additional fee.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-4">
+                {freeAdditions.map((item) => (
+                  <div
+                    key={item.id}
+                    className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-5 flex flex-col justify-between gap-3 transition-colors hover:bg-zinc-100 dark:hover:bg-zinc-800/80"
+                  >
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-zinc-950 text-white dark:bg-white dark:text-zinc-950">
+                          {item.icon}
+                        </span>
+                        <span className="font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
+                          FREE (LKR 0)
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">
+                        {item.tag}
+                      </div>
+                      <h4 className="text-sm font-bold text-zinc-950 dark:text-white">{item.title}</h4>
+                      <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                        {item.summary}
+                      </p>
+                    </div>
+                    <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 text-[11px] font-semibold text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5">
+                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <span>Included Automatically</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setWizardWindow(2)}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-zinc-300 dark:border-zinc-700 px-4 py-2 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                  <span>Back: Secondary Features</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWizardWindow(4)}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-zinc-950 dark:bg-white px-5 py-2.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90"
+                >
+                  <span>Next: Billing Summary & Checkout</span>
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* WINDOW 4: TRANSPARENT BILLING SUMMARY & CHECKOUT */}
+          {wizardWindow === 4 && (
+            <div className="space-y-5">
+              <div>
+                <h3 className="text-sm font-bold text-zinc-950 dark:text-white">
+                  Window 4 - Transparent Billing Summary & Payment Checkout
+                </h3>
+                <p className="text-xs text-zinc-500">
+                  Review your selected Primary Desks, Secondary Add-ons, and Complimentary Free Features before confirming payment.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                <div className="lg:col-span-7 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-3">
+                    <span className="text-xs font-bold uppercase tracking-wider text-zinc-500">
+                      Itemized Statement ({billingLabel(cycle)})
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(['monthly', 'half_year', 'annual'] as BillingCycle[]).map((c) => (
+                        <button
+                          key={c}
+                          type="button"
+                          onClick={() => setCycle(c)}
+                          className={`min-h-[36px] rounded-lg px-2.5 py-1 text-[11px] font-semibold ${
+                            cycle === c
+                              ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                              : 'border border-zinc-300 dark:border-zinc-700'
+                          }`}
+                        >
+                          {billingLabel(c)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 text-xs">
+                    <div className="font-bold text-zinc-950 dark:text-white">
+                      Primary Features ({feeTotals.primaryDesks.length})
+                    </div>
+                    {feeTotals.primaryDesks.length === 0 ? (
+                      <div className="text-zinc-500 italic">None selected (Standalone Add-on mode)</div>
+                    ) : (
+                      feeTotals.primaryDesks.map((deskId) => {
+                        const obj = desks.find((d) => d.id === deskId);
+                        return (
+                          <div key={deskId} className="flex items-center justify-between">
+                            <span>{obj?.title[lang] || deskId}</span>
+                            <span className="font-mono tabular-nums font-semibold">
+                              LKR {PRIMARY_DESK_PRICES_LKR[deskId][cycle].toLocaleString()}.00
+                            </span>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div className="space-y-2 text-xs border-t border-zinc-200 dark:border-zinc-800 pt-3">
+                    <div className="font-bold text-zinc-950 dark:text-white">
+                      Secondary Features / Add-ons ({feeTotals.addons.length})
+                    </div>
+                    {feeTotals.addons.length === 0 ? (
+                      <div className="text-zinc-500 italic">None selected</div>
+                    ) : (
+                      feeTotals.addons.map((addonId) => {
+                        const obj = addons.find((a) => a.id === addonId);
+                        return (
+                          <div key={addonId} className="flex items-center justify-between">
+                            <span>{obj?.name[lang] || addonId}</span>
+                            <span className="font-mono tabular-nums font-semibold">
+                              LKR {ADDON_PRICES_LKR[addonId][cycle].toLocaleString()}.00
+                            </span>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div className="space-y-1 text-xs border-t border-zinc-200 dark:border-zinc-800 pt-3">
+                    <div className="font-bold text-zinc-950 dark:text-white">Complimentary Free Additions</div>
+                    <div className="flex items-center justify-between text-emerald-700 dark:text-emerald-400">
+                      <span>Legal News + Trending Topics + Neethi Library + Neethi AI Pro + LKR 0 Public Doc Waiver</span>
+                      <span className="font-mono tabular-nums font-bold">LKR 0.00</span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between border-t border-zinc-300 dark:border-zinc-700 pt-3 text-sm font-bold text-zinc-950 dark:text-white">
+                    <span>Total Payable ({billingLabel(cycle)})</span>
+                    <span className="font-mono tabular-nums">
+                      LKR {feeTotals.totalLkr.toLocaleString()}.00
+                    </span>
+                  </div>
+                </div>
+
+                <div className="lg:col-span-5 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 flex flex-col justify-between gap-4">
+                  <div className="space-y-3">
+                    <div className="text-xs font-bold uppercase tracking-wider text-zinc-500">
+                      Payment Method
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      {(['card', 'lankaqr', 'wallet'] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => setPaymentMethod(m)}
+                          className={`min-h-[44px] rounded-xl px-3 py-2 text-xs font-bold uppercase ${
+                            paymentMethod === m
+                              ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                              : 'border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                          }`}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="text-xs text-zinc-500 leading-relaxed">
+                      Immediate activation for {BILLING_CYCLES[cycle].days} days. Itemized receipt and category history are recorded under Subscription & Billings in the Application Menu.
+                    </p>
+                  </div>
+
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      disabled={checkoutBusy || !canCheckout}
+                      onClick={handleActivatePlan}
+                      className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-zinc-950 dark:bg-white px-5 py-3 text-xs font-mono tabular-nums font-bold text-white dark:text-zinc-950 hover:opacity-90 disabled:opacity-50"
+                    >
+                      <CreditCard className="h-4 w-4" />
+                      <span>
+                        {checkoutBusy
+                          ? 'Processing Activation...'
+                          : !canCheckout
+                            ? 'Select at least 1 Primary or Secondary Feature'
+                            : `Confirm & Activate (LKR ${feeTotals.totalLkr.toLocaleString()}.00)`}
+                      </span>
                     </button>
-                  ))}
+                  </div>
                 </div>
               </div>
 
-              {studyCat === 'books' && (
-                <div className="space-y-4">
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
-                    {STUDY_BOOKS.map((b) => {
-                      const title =
-                        lang === 'si' ? b.titleSi : lang === 'ta' ? b.titleTa : b.titleEn;
-                      const active = selectedBookId === b.id;
-                      return (
-                        <button
-                          key={b.id}
-                          type="button"
-                          onClick={() => setSelectedBookId(b.id)}
-                          className={`rounded-lg border p-3.5 text-left space-y-2 transition-colors ${
-                            active
-                              ? 'border-zinc-950 dark:border-white bg-white dark:bg-zinc-900'
-                              : 'border-zinc-200 dark:border-zinc-800 bg-white/70 dark:bg-zinc-900/60 hover:border-zinc-400'
-                          }`}
-                        >
-                          <div className="text-[10px] font-mono text-zinc-500">
-                            {b.region} · {b.level}
-                          </div>
-                          <div className="text-xs font-bold text-zinc-950 dark:text-white">{title}</div>
-                          <div className="text-[11px] font-semibold underline">
-                            {active ? 'Reading Volume' : 'Open Volume'}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setWizardWindow(3)}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-zinc-300 dark:border-zinc-700 px-4 py-2 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                  <span>Back: Free Additional Features</span>
+                </button>
+                {subStatus.isEntitled && (
+                  <button
+                    type="button"
+                    onClick={() => setWizardOpen(false)}
+                    className="min-h-[44px] rounded-xl border border-zinc-300 dark:border-zinc-700 px-4 py-2 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    Return to Active Premium Home
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
-                  <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-3">
-                      <div>
-                        <div className="text-[11px] font-mono text-zinc-500">
-                          {currentBook.region} · {currentBook.level}
-                        </div>
-                        <h4 className="text-sm font-bold text-zinc-950 dark:text-white">
-                          {lang === 'si'
-                            ? currentBook.titleSi
-                            : lang === 'ta'
-                              ? currentBook.titleTa
-                              : currentBook.titleEn}
-                        </h4>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          downloadOfficialDocumentPdf({
-                            fileName: `study-volume-${currentBook.id}.pdf`,
-                            heading: currentBook.titleEn,
-                            subHeading: `${currentBook.region} - ${currentBook.level}`,
-                            refCode: currentBook.level,
-                            content: currentBook.chapterSummary,
-                          })
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-[11px] font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        <span>Download Study Chapter</span>
-                      </button>
+      {/* ========================================================================
+          ACTIVE SUBSCRIBER HOME WORKSPACE (STRICTLY GATED BY ENTITLEMENTS)
+         ======================================================================== */}
+      {subStatus.isEntitled && !wizardOpen && (
+        <>
+          {/* 1. FIVE PRIMARY FUNCTIONAL PREMIUM DESKS */}
+          <section
+            id="premium-desks-section"
+            className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 sm:p-6 space-y-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-bold text-zinc-950 dark:text-white">
+                  5 Primary Functional Legal Desks
+                </h2>
+                <p className="text-xs text-zinc-500 mt-0.5">
+                  Subscribed Primary Desks run live legal workflows and trilingual PDF generation; unsubscribed desks stay locked until activated.
+                </p>
+              </div>
+              <span className="font-mono tabular-nums text-[11px] text-zinc-500">
+                {subStatus.activeDesks.length} of 5 Desks Unlocked
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+              {desks.map((d) => {
+                const deskOwned = activeDeskSet.has(d.id);
+                const deskPrice = PRIMARY_DESK_PRICES_LKR[d.id][cycle];
+                return (
+                  <button
+                    key={d.id}
+                    type="button"
+                    onClick={() => setActiveDesk(d.id)}
+                    className={`min-h-[56px] rounded-xl border p-3 text-left transition-colors ${
+                      activeDesk === d.id
+                        ? 'border-zinc-950 bg-zinc-950 text-white dark:border-white dark:bg-white dark:text-zinc-950'
+                        : 'border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800/80'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1 text-xs font-bold">
+                      <span className="flex items-center gap-1.5 truncate">
+                        {deskOwned ? d.icon : <Lock className="h-3.5 w-3.5 opacity-60 shrink-0" />}
+                        <span className="truncate">{d.title[lang]}</span>
+                      </span>
                     </div>
-                    <pre className="whitespace-pre-wrap font-sans text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
-                      {currentBook.chapterSummary}
-                    </pre>
+                    <div className="mt-1 flex items-center justify-between text-[10px] font-mono tabular-nums opacity-85">
+                      <span className="truncate mr-1">{d.audience[lang]}</span>
+                      <span className="shrink-0 font-bold">
+                        {deskOwned ? 'ACTIVE' : `LOCKED · LKR ${deskPrice.toLocaleString()}`}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 sm:p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-bold text-zinc-950 dark:text-white">{currentDeskObj.title[lang]}</h3>
+                  <p className="text-xs text-zinc-500">{currentDeskObj.audience[lang]}</p>
+                </div>
+                {activeDesk === 'practice' && activeDeskSet.has('practice') && (
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-1">
+                    <button
+                      type="button"
+                      onClick={() => setPracticeTab('simulator')}
+                      className={`min-h-[40px] rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                        practiceTab === 'simulator'
+                          ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                          : 'text-zinc-600 dark:text-zinc-300'
+                      }`}
+                    >
+                      Trial & Bench Rehearsal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPracticeTab('chamber')}
+                      className={`min-h-[40px] rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                        practiceTab === 'chamber'
+                          ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                          : 'text-zinc-600 dark:text-zinc-300'
+                      }`}
+                    >
+                      Full Chamber, Advisor & Secretary Suite
+                    </button>
                   </div>
+                )}
+              </div>
+
+              <p className="text-xs sm:text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed">
+                {currentDeskObj.desc[lang]}
+              </p>
+
+              {!activeDeskSet.has(activeDesk) ? (
+                <div className="rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-5 flex flex-wrap items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 text-xs font-bold text-zinc-950 dark:text-white">
+                      <Lock className="h-4 w-4 shrink-0" />
+                      <span>Deactivated - "{currentDeskObj.title[lang]}" is not included in your active plan</span>
+                    </div>
+                    <p className="text-xs font-mono tabular-nums text-zinc-500">
+                      Monthly: LKR {PRIMARY_DESK_PRICES_LKR[activeDesk].monthly.toLocaleString()}.00 | Half an Year: LKR {PRIMARY_DESK_PRICES_LKR[activeDesk].half_year.toLocaleString()}.00 | Annual: LKR {PRIMARY_DESK_PRICES_LKR[activeDesk].annual.toLocaleString()}.00
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openWizardAt(1, activeDesk)}
+                    className="min-h-[44px] rounded-xl bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90"
+                  >
+                    Unlock in Subscription Wizard
+                  </button>
+                </div>
+              ) : (
+                <>
+                  {/* DESK 1A / 2 / 3 / 4: LIVE SPECIALIST LEGAL WORKSTATION */}
+                  {((activeDesk === 'practice' && practiceTab === 'simulator') ||
+                    activeDesk === 'corporate' ||
+                    activeDesk === 'banking' ||
+                    activeDesk === 'adr') && (
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 pt-2">
+                      <form
+                        onSubmit={handleRunDeskAssist}
+                        className="lg:col-span-5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 space-y-3"
+                      >
+                        <div>
+                          <label className="block text-xs font-semibold mb-1">Sector / Practice Module</label>
+                          <select
+                            value={deskSubSector}
+                            onChange={(e) => setDeskSubSector(e.target.value)}
+                            className="w-full min-h-[44px] rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs"
+                          >
+                            {currentDeskObj.subSectors.map((opt) => (
+                              <option key={opt} value={opt}>
+                                {opt}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <input
+                            type="text"
+                            value={deskPartyA}
+                            onChange={(e) => setDeskPartyA(e.target.value)}
+                            placeholder={
+                              activeDesk === 'banking'
+                                ? 'Bank / Lender Name'
+                                : activeDesk === 'corporate'
+                                  ? 'Company / Enterprise Name'
+                                  : 'Party A / Petitioner'
+                            }
+                            className="min-h-[44px] rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs"
+                          />
+                          <input
+                            type="text"
+                            value={deskPartyB}
+                            onChange={(e) => setDeskPartyB(e.target.value)}
+                            placeholder={
+                              activeDesk === 'banking'
+                                ? 'Borrower / Mortgagor'
+                                : 'Counterparty / Respondent'
+                            }
+                            className="min-h-[44px] rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs"
+                          />
+                        </div>
+
+                        <input
+                          type="text"
+                          value={deskTitle}
+                          onChange={(e) => setDeskTitle(e.target.value)}
+                          placeholder="Matter Heading / Reference (optional)"
+                          className="w-full min-h-[44px] rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs"
+                        />
+
+                        <textarea
+                          rows={5}
+                          value={deskFacts}
+                          onChange={(e) => setDeskFacts(e.target.value)}
+                          placeholder="Enter key chronological facts, contract terms, loan facility details, dispute amounts, or examination questions..."
+                          className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 p-3 text-xs"
+                        />
+
+                        {deskError && (
+                          <p className="text-xs text-red-600 dark:text-red-400">{deskError}</p>
+                        )}
+
+                        <button
+                          type="submit"
+                          disabled={deskBusy}
+                          className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg bg-zinc-950 dark:bg-white px-4 py-2.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90 disabled:opacity-60"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>{deskBusy ? 'Generating Legal Work...' : 'Generate Official Desk Output'}</span>
+                        </button>
+                      </form>
+
+                      <div className="lg:col-span-7 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-2">
+                          <span className="text-xs font-bold text-zinc-950 dark:text-white">
+                            Desk Output & Saved Sessions ({filteredDeskSessions.length})
+                          </span>
+                          {(activeSession && activeSession.deskType === currentDeskKey
+                            ? activeSession
+                            : filteredDeskSessions[0]) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const target =
+                                  activeSession && activeSession.deskType === currentDeskKey
+                                    ? activeSession
+                                    : filteredDeskSessions[0];
+                                if (!target) return;
+                                downloadOfficialDocumentPdf({
+                                  fileName: `${currentDeskKey}-${target.id}.pdf`,
+                                  heading: target.title,
+                                  subHeading: target.subSector || currentDeskObj.title[lang],
+                                  refCode: target.subSector,
+                                  content: target.responseText,
+                                });
+                              }}
+                              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-zinc-950 dark:bg-white px-3 py-1.5 text-[11px] font-semibold text-white dark:text-zinc-950"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              <span>Download Official PDF</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {filteredDeskSessions.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {filteredDeskSessions.slice(0, 6).map((s) => {
+                              const selected =
+                                (activeSession?.id || filteredDeskSessions[0]?.id) === s.id;
+                              return (
+                                <button
+                                  key={s.id}
+                                  type="button"
+                                  onClick={() => setActiveSession(s)}
+                                  className={`rounded-md px-2.5 py-1 text-[11px] font-semibold ${
+                                    selected
+                                      ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                                      : 'border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300'
+                                  }`}
+                                >
+                                  {s.title.slice(0, 32)}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        <pre className="min-h-[260px] max-h-[420px] overflow-y-auto whitespace-pre-wrap rounded-lg bg-zinc-50 dark:bg-zinc-950 p-4 font-sans text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
+                          {(activeSession && activeSession.deskType === currentDeskKey
+                            ? activeSession.responseText
+                            : filteredDeskSessions[0]?.responseText) ||
+                            'Submit facts on the left to run this specialist legal desk and download formatted official outputs.'}
+                        </pre>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* DESK 1B: FULL LAWYER CHAMBER, ADVISOR & SECRETARY SUITE */}
+                  {activeDesk === 'practice' && practiceTab === 'chamber' && (
+                    <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden">
+                      <LawyerProWorkspace />
+                    </div>
+                  )}
+
+                  {/* DESK 5: FUNCTIONAL LEGAL STUDY DESK (DIPLOMA TO PHD) */}
+                  {activeDesk === 'study' && (
+                    <div className="pt-4 border-t border-zinc-200 dark:border-zinc-800 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-bold uppercase tracking-wider text-zinc-500">
+                          Neethi Student Library (Diploma to PhD) & Student AI Assistant
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {(
+                            [
+                              ['books', 'Legal Books (SL & Foreign)'],
+                              ['cases', 'Case Laws (NLR, SLR, Other)'],
+                              ['statutes', 'Statutes, Gazettes & Circulars'],
+                              ['assistant', 'Student AI Assistant'],
+                            ] as const
+                          ).map(([id, lbl]) => (
+                            <button
+                              key={id}
+                              type="button"
+                              onClick={() => setStudyCat(id)}
+                              className={`min-h-[40px] rounded-md px-3 py-1.5 text-xs font-semibold ${
+                                studyCat === id
+                                  ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                                  : 'border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900'
+                              }`}
+                            >
+                              {lbl}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {studyCat === 'books' && (
+                        <div className="space-y-4">
+                          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+                            {STUDY_BOOKS.map((b) => {
+                              const title =
+                                lang === 'si' ? b.titleSi : lang === 'ta' ? b.titleTa : b.titleEn;
+                              const active = selectedBookId === b.id;
+                              return (
+                                <button
+                                  key={b.id}
+                                  type="button"
+                                  onClick={() => setSelectedBookId(b.id)}
+                                  className={`rounded-lg border p-3.5 text-left space-y-2 transition-colors ${
+                                    active
+                                      ? 'border-zinc-950 dark:border-white bg-white dark:bg-zinc-900'
+                                      : 'border-zinc-200 dark:border-zinc-800 bg-white/70 dark:bg-zinc-900/60 hover:border-zinc-400'
+                                  }`}
+                                >
+                                  <div className="text-[10px] font-mono text-zinc-500">
+                                    {b.region} · {b.level}
+                                  </div>
+                                  <div className="text-xs font-bold text-zinc-950 dark:text-white">{title}</div>
+                                  <div className="text-[11px] font-semibold underline">
+                                    {active ? 'Reading Volume' : 'Open Volume'}
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-3">
+                              <div>
+                                <div className="text-[11px] font-mono text-zinc-500">
+                                  {currentBook.region} · {currentBook.level}
+                                </div>
+                                <h4 className="text-sm font-bold text-zinc-950 dark:text-white">
+                                  {lang === 'si'
+                                    ? currentBook.titleSi
+                                    : lang === 'ta'
+                                      ? currentBook.titleTa
+                                      : currentBook.titleEn}
+                                </h4>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  downloadOfficialDocumentPdf({
+                                    fileName: `study-volume-${currentBook.id}.pdf`,
+                                    heading: currentBook.titleEn,
+                                    subHeading: `${currentBook.region} - ${currentBook.level}`,
+                                    refCode: currentBook.level,
+                                    content: currentBook.chapterSummary,
+                                  })
+                                }
+                                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-[11px] font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                <span>Download Study Chapter</span>
+                              </button>
+                            </div>
+                            <pre className="whitespace-pre-wrap font-sans text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
+                              {currentBook.chapterSummary}
+                            </pre>
+                          </div>
+                        </div>
+                      )}
+
+                      {studyCat === 'cases' && (
+                        <div className="space-y-3">
+                          <div className="flex flex-wrap gap-1.5">
+                            {(['ALL', 'NLR', 'SLR', 'OTHER'] as const).map((s) => (
+                              <button
+                                key={s}
+                                type="button"
+                                onClick={() => setCaseSeriesFilter(s)}
+                                className={`rounded px-2.5 py-1 text-[11px] font-mono font-semibold ${
+                                  caseSeriesFilter === s
+                                    ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                                    : 'border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900'
+                                }`}
+                              >
+                                {s}
+                              </button>
+                            ))}
+                          </div>
+                          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                            <div className="lg:col-span-5 space-y-2 max-h-[380px] overflow-y-auto">
+                              {filteredCases.map((c) => (
+                                <button
+                                  key={c.id}
+                                  type="button"
+                                  onClick={() => setSelectedCaseItem(c)}
+                                  className={`w-full rounded-lg border p-3.5 text-left space-y-1 ${
+                                    selectedCaseItem?.id === c.id
+                                      ? 'border-zinc-950 bg-zinc-950 text-white dark:border-white dark:bg-white dark:text-zinc-950'
+                                      : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900'
+                                  }`}
+                                >
+                                  <div className="text-[11px] font-mono opacity-75">
+                                    {c.series} · {c.citation} · {c.court}
+                                  </div>
+                                  <div className="text-xs font-bold">{c.caseName}</div>
+                                  <p className="text-[11px] opacity-80 line-clamp-2">
+                                    {tr(c as unknown as Record<string, unknown>, 'held', lang)}
+                                  </p>
+                                </button>
+                              ))}
+                            </div>
+
+                            <div className="lg:col-span-7 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 space-y-3 text-xs">
+                              {selectedCaseItem ? (
+                                <>
+                                  <div className="flex flex-wrap items-start justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-2">
+                                    <div>
+                                      <div className="font-mono text-zinc-500">
+                                        {selectedCaseItem.citation} · {selectedCaseItem.court}
+                                      </div>
+                                      <h4 className="text-sm font-bold text-zinc-950 dark:text-white">
+                                        {selectedCaseItem.caseName}
+                                      </h4>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        downloadOfficialDocumentPdf({
+                                          fileName: `${selectedCaseItem.citation.replace(/\s+/g, '-')}-case-digest.pdf`,
+                                          heading: `${selectedCaseItem.caseName} (${selectedCaseItem.citation})`,
+                                          subHeading: selectedCaseItem.court,
+                                          refCode: selectedCaseItem.citation,
+                                          content: [
+                                            `HELD\n${tr(selectedCaseItem as unknown as Record<string, unknown>, 'held', lang)}`,
+                                            `RATIO DECIDENDI\n${tr(selectedCaseItem as unknown as Record<string, unknown>, 'ratio', lang)}`,
+                                            `FACTS & REASONING\n${tr(selectedCaseItem as unknown as Record<string, unknown>, 'facts', lang)} ${tr(selectedCaseItem as unknown as Record<string, unknown>, 'reasoning', lang)}`,
+                                            `FINAL ORDER\n${tr(selectedCaseItem as unknown as Record<string, unknown>, 'finalOrder', lang)}`,
+                                          ].join('\n\n'),
+                                        })
+                                      }
+                                      className="inline-flex min-h-[40px] items-center gap-1 rounded border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-semibold"
+                                    >
+                                      <Download className="h-3 w-3" />
+                                      <span>Official PDF</span>
+                                    </button>
+                                  </div>
+                                  <div>
+                                    <div className="font-semibold">Held</div>
+                                    <p className="text-zinc-600 dark:text-zinc-300 mt-0.5">
+                                      {tr(selectedCaseItem as unknown as Record<string, unknown>, 'held', lang)}
+                                    </p>
+                                  </div>
+                                  <div>
+                                    <div className="font-semibold">Ratio Decidendi</div>
+                                    <p className="text-zinc-600 dark:text-zinc-300 mt-0.5">
+                                      {tr(selectedCaseItem as unknown as Record<string, unknown>, 'ratio', lang)}
+                                    </p>
+                                  </div>
+                                  <div>
+                                    <div className="font-semibold">Facts & Reasoning</div>
+                                    <p className="text-zinc-600 dark:text-zinc-400 mt-0.5">
+                                      {tr(selectedCaseItem as unknown as Record<string, unknown>, 'facts', lang)}{' '}
+                                      {tr(selectedCaseItem as unknown as Record<string, unknown>, 'reasoning', lang)}
+                                    </p>
+                                  </div>
+                                </>
+                              ) : (
+                                <p className="text-zinc-500">Select a case digest on the left.</p>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {studyCat === 'statutes' && (
+                        <div className="space-y-3">
+                          <div className="flex flex-wrap gap-1.5">
+                            {(
+                              [
+                                ['all', 'All Materials'],
+                                ['ordinance', 'Ordinances'],
+                                ['act', 'Acts & Constitution'],
+                                ['amendment', 'Amendments'],
+                                ['gazette', 'Ordinary Gazettes'],
+                                ['extraordinary', 'Extraordinary Gazettes'],
+                                ['hazard_circular', 'Hazards & Gov Circulars'],
+                              ] as const
+                            ).map(([cat, lbl]) => (
+                              <button
+                                key={cat}
+                                type="button"
+                                onClick={() => setStatuteFilter(cat)}
+                                className={`rounded px-2.5 py-1 text-[11px] font-semibold ${
+                                  statuteFilter === cat
+                                    ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                                    : 'border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900'
+                                }`}
+                              >
+                                {lbl}
+                              </button>
+                            ))}
+                          </div>
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            {filteredStatutes.map((st) => {
+                              const stTitle = tr(st as unknown as Record<string, unknown>, 'title', lang);
+                              const stBody = tr(st as unknown as Record<string, unknown>, 'summary', lang);
+                              return (
+                                <button
+                                  key={`st-${st.id}`}
+                                  type="button"
+                                  onClick={() =>
+                                    setSelectedStatuteItem({
+                                      title: stTitle,
+                                      ref: `${st.category.toUpperCase()} - ${st.actNumber}`,
+                                      body: stBody,
+                                    })
+                                  }
+                                  className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3.5 text-left space-y-1 hover:border-zinc-400"
+                                >
+                                  <div className="text-[10px] font-mono uppercase text-zinc-500">
+                                    {st.category} · {st.actNumber}
+                                  </div>
+                                  <div className="text-xs font-bold">{stTitle}</div>
+                                  <p className="text-xs text-zinc-600 dark:text-zinc-400 line-clamp-2">{stBody}</p>
+                                </button>
+                              );
+                            })}
+                            {filteredGazettes.map((g) => {
+                              const gTitle = tr(g as unknown as Record<string, unknown>, 'title', lang);
+                              const gBody = tr(g as unknown as Record<string, unknown>, 'summary', lang);
+                              return (
+                                <button
+                                  key={`gz-${g.id}`}
+                                  type="button"
+                                  onClick={() =>
+                                    setSelectedStatuteItem({
+                                      title: gTitle,
+                                      ref: `${g.type.toUpperCase()} - ${g.gazetteNumber} (${g.publishedDate})`,
+                                      body: gBody,
+                                    })
+                                  }
+                                  className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3.5 text-left space-y-1 hover:border-zinc-400"
+                                >
+                                  <div className="text-[10px] font-mono uppercase text-zinc-500">
+                                    {g.type} · {g.gazetteNumber}
+                                  </div>
+                                  <div className="text-xs font-bold">{gTitle}</div>
+                                  <p className="text-xs text-zinc-600 dark:text-zinc-400 line-clamp-2">{gBody}</p>
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          {selectedStatuteItem && (
+                            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 space-y-2 text-xs">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div>
+                                  <div className="font-mono text-zinc-500">{selectedStatuteItem.ref}</div>
+                                  <h4 className="text-sm font-bold text-zinc-950 dark:text-white">
+                                    {selectedStatuteItem.title}
+                                  </h4>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    downloadOfficialDocumentPdf({
+                                      fileName: 'statute-reference.pdf',
+                                      heading: selectedStatuteItem.title,
+                                      subHeading: selectedStatuteItem.ref,
+                                      refCode: selectedStatuteItem.ref,
+                                      content: selectedStatuteItem.body,
+                                    })
+                                  }
+                                  className="inline-flex min-h-[40px] items-center gap-1 rounded border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-semibold"
+                                >
+                                  <Download className="h-3 w-3" />
+                                  <span>Official PDF</span>
+                                </button>
+                              </div>
+                              <p className="leading-relaxed text-zinc-700 dark:text-zinc-300">{selectedStatuteItem.body}</p>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {studyCat === 'assistant' && (
+                        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 space-y-4">
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-3">
+                            <div className="text-xs font-bold flex items-center gap-1.5">
+                              <MessageSquare className="h-4 w-4" />
+                              <span>Student AI Assistant (Diploma to PhD Educational Collaboration)</span>
+                            </div>
+                            <select
+                              value={studentLevel}
+                              onChange={(e) => setStudentLevel(e.target.value)}
+                              className="min-h-[40px] rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 text-xs font-semibold"
+                            >
+                              <option value="Diploma">Diploma in Law</option>
+                              <option value="LL.B / Sri Lanka Law College">LL.B / Sri Lanka Law College</option>
+                              <option value="LL.M">LL.M / Postgraduate</option>
+                              <option value="PhD / Comparative Research">PhD / Comparative Legal Research</option>
+                            </select>
+                          </div>
+
+                          <form onSubmit={handleAskStudentAi} className="flex flex-wrap gap-2">
+                            <input
+                              type="text"
+                              value={studentQuestion}
+                              onChange={(e) => setStudentQuestion(e.target.value)}
+                              placeholder="Ask any Diploma to PhD legal question (citations, ratio decidendi, statutory interpretation)..."
+                              className="flex-1 min-w-[240px] min-h-[44px] rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-xs"
+                            />
+                            <button
+                              type="submit"
+                              disabled={studentBusy}
+                              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-semibold text-white dark:text-zinc-950 disabled:opacity-60"
+                            >
+                              <Send className="h-3.5 w-3.5" />
+                              <span>{studentBusy ? 'Researching...' : 'Ask AI'}</span>
+                            </button>
+                          </form>
+
+                          {studentError && (
+                            <p className="text-xs text-red-600 dark:text-red-400">{studentError}</p>
+                          )}
+
+                          {studentSessions.length > 0 ? (
+                            <div className="space-y-3 max-h-[380px] overflow-y-auto">
+                              {studentSessions.map((entry) => (
+                                <div
+                                  key={entry.id}
+                                  className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-3.5 space-y-2 text-xs"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="font-mono text-[10px] text-zinc-500">
+                                      {entry.subSector} · {entry.language.toUpperCase()}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        downloadOfficialDocumentPdf({
+                                          fileName: `study-brief-${entry.id}.pdf`,
+                                          heading: entry.title,
+                                          subHeading: `Academic Level: ${entry.subSector}`,
+                                          refCode: entry.subSector,
+                                          content: `QUESTION\n${entry.promptText}\n\nANALYSIS\n${entry.responseText}`,
+                                        })
+                                      }
+                                      className="inline-flex min-h-[36px] items-center gap-1 rounded border border-zinc-300 dark:border-zinc-700 px-2 py-0.5 text-[10px] font-semibold"
+                                    >
+                                      <Download className="h-3 w-3" />
+                                      <span>Study Note</span>
+                                    </button>
+                                  </div>
+                                  <div className="font-bold text-zinc-950 dark:text-white">{entry.promptText}</div>
+                                  <pre className="whitespace-pre-wrap font-sans text-zinc-700 dark:text-zinc-300 leading-relaxed">
+                                    {entry.responseText}
+                                  </pre>
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="rounded-lg border border-dashed border-zinc-300 dark:border-zinc-700 p-4 text-xs text-zinc-500">
+                              Ask a doctrinal, statutory, or comparative law question above to generate structured citations and downloadable study notes.
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </section>
+
+          {/* 2. FIVE SECONDARY STANDALONE / BUNDLED ADD-ON TOOLS */}
+          <section
+            id="premium-plugins-section"
+            className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 sm:p-6 space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-bold text-zinc-950 dark:text-white">
+                  5 Secondary Functional Add-On Tools
+                </h2>
+                <p className="text-xs text-zinc-500 mt-0.5">
+                  Only subscribed Add-on modules execute here; deactivated modules prompt you to unlock them in Window 2 of the Subscription Wizard.
+                </p>
+              </div>
+              <span className="font-mono tabular-nums text-[11px] text-zinc-500">
+                {subStatus.activeAddons.length} of 5 Add-ons Active
+              </span>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              {addons.map((a) => {
+                const owned = activeAddonSet.has(a.id);
+                return (
+                  <button
+                    key={a.id}
+                    type="button"
+                    onClick={() => setActiveAddonTab(a.id)}
+                    className={`min-h-[44px] inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold ${
+                      activeAddonTab === a.id
+                        ? 'border-zinc-950 bg-zinc-950 text-white dark:border-white dark:bg-white dark:text-zinc-950'
+                        : 'border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800/80'
+                    }`}
+                  >
+                    {owned ? a.icon : <Lock className="h-3.5 w-3.5 opacity-60" />}
+                    <span>{a.name[lang]}</span>
+                    <span
+                      className={`ml-1 rounded px-1.5 py-0.5 text-[9px] font-mono font-bold ${
+                        owned
+                          ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                          : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-500'
+                      }`}
+                    >
+                      {owned ? 'ON' : 'LOCKED'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-3">
+                <div>
+                  <h3 className="text-sm font-bold">{currentAddonObj.name[lang]}</h3>
+                  <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5">{currentAddonObj.desc[lang]}</p>
+                </div>
+                {!activeAddonSet.has(currentAddonObj.id) && (
+                  <button
+                    type="button"
+                    onClick={() => openWizardAt(2, undefined, currentAddonObj.id)}
+                    className="min-h-[44px] rounded-xl bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90 shrink-0"
+                  >
+                    Unlock in Subscription Wizard
+                  </button>
+                )}
+              </div>
+
+              {activeAddonSet.has(currentAddonObj.id) ? (
+                <ProPluginsAndLibrary activeTab={ADDON_TO_PLUGIN_TAB[activeAddonTab]} />
+              ) : (
+                <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 flex flex-wrap items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 text-xs font-bold text-zinc-950 dark:text-white">
+                      <Lock className="h-4 w-4" />
+                      <span>Deactivated - Activate "{currentAddonObj.name[lang]}" Standalone or Bundled</span>
+                    </div>
+                    <p className="text-xs font-mono tabular-nums text-zinc-500">
+                      Monthly: LKR 299.00 | Half an Year: LKR 1,299.00 | Annual: LKR 2,499.00
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openWizardAt(2, undefined, currentAddonObj.id)}
+                    className="min-h-[44px] rounded-xl bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-mono tabular-nums font-semibold text-white dark:text-zinc-950 hover:opacity-90"
+                  >
+                    Open Window 2 (Add-ons)
+                  </button>
                 </div>
               )}
+            </div>
+          </section>
 
-              {studyCat === 'cases' && (
-                <div className="space-y-3">
+          {/* 3. COMPLIMENTARY FREE FEATURES FOR SUBSCRIBERS: NEWS, TRENDING TOPICS & NEETHI LIBRARY */}
+          <section
+            id="premium-complimentary-section"
+            className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 sm:p-6 space-y-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 dark:border-zinc-800 pb-4">
+              <div>
+                <div className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5 font-semibold">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>INCLUDED FREE FOR PREMIUM SUBSCRIBERS · SRI LANKA</span>
+                </div>
+                <h2 className="text-base font-bold text-zinc-950 dark:text-white mt-0.5">
+                  Legal News, Trending Legal Topics & Neethi Corpus Library
+                </h2>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setComplimentaryTab('feed')}
+                  className={`min-h-[44px] inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold ${
+                    complimentaryTab === 'feed'
+                      ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                      : 'border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                  }`}
+                >
+                  <Newspaper className="h-3.5 w-3.5" />
+                  <span>Legal News & Trending</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setComplimentaryTab('library')}
+                  className={`min-h-[44px] inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold ${
+                    complimentaryTab === 'library'
+                      ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                      : 'border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                  }`}
+                >
+                  <Library className="h-3.5 w-3.5" />
+                  <span>Neethi Library (Cases · Statutes · Gazettes)</span>
+                </button>
+              </div>
+            </div>
+
+            {complimentaryTab === 'feed' && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap gap-1.5">
-                    {(['ALL', 'NLR', 'SLR', 'OTHER'] as const).map((s) => (
-                      <button
-                        key={s}
-                        type="button"
-                        onClick={() => setCaseSeriesFilter(s)}
-                        className={`rounded px-2.5 py-1 text-[11px] font-mono font-semibold ${
-                          caseSeriesFilter === s
-                            ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
-                            : 'border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900'
-                        }`}
-                      >
-                        {s}
-                      </button>
-                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setNewsTab('news')}
+                      className={`min-h-[44px] inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold ${
+                        newsTab === 'news'
+                          ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                          : 'border border-zinc-200 dark:border-zinc-800'
+                      }`}
+                    >
+                      <Newspaper className="h-3.5 w-3.5" />
+                      <span>Legal News Channel (Parliament & Judgments)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setNewsTab('trending')}
+                      className={`min-h-[44px] inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold ${
+                        newsTab === 'trending'
+                          ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                          : 'border border-zinc-200 dark:border-zinc-800'
+                      }`}
+                    >
+                      <TrendingUp className="h-3.5 w-3.5" />
+                      <span>Trending Legal Topics (Enforcement, Arrests & Bails)</span>
+                    </button>
                   </div>
+
+                  <button
+                    type="button"
+                    disabled={newsRefreshBusy}
+                    onClick={handleRefreshLiveNews}
+                    className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3.5 py-2 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${newsRefreshBusy ? 'animate-spin' : ''}`} />
+                    <span>{newsRefreshBusy ? 'Refreshing Live SL Feed...' : 'Refresh Live SL Updates'}</span>
+                  </button>
+                </div>
+
+                {newsRefreshMsg && (
+                  <p className="text-xs text-zinc-600 dark:text-zinc-300">{newsRefreshMsg}</p>
+                )}
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {news
+                    .filter((n) => n.kind === newsTab)
+                    .map((item) => {
+                      const title = tr(item as unknown as Record<string, unknown>, 'title', lang);
+                      const summary = tr(item as unknown as Record<string, unknown>, 'summary', lang);
+                      const impact = tr(item as unknown as Record<string, unknown>, 'impact', lang);
+                      const isExpanded = expandedNewsId === item.id;
+                      return (
+                        <article
+                          key={item.id}
+                          onClick={() => setExpandedNewsId(isExpanded ? null : item.id)}
+                          className="cursor-pointer rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-2 hover:bg-zinc-100 dark:hover:bg-zinc-800/80 transition-colors"
+                        >
+                          <div className="flex items-center justify-between text-[11px] font-mono text-zinc-500">
+                            <span>{item.linkedCitation}</span>
+                            <span>{item.publishedDate}</span>
+                          </div>
+                          <h3 className="text-sm font-bold text-zinc-950 dark:text-white">{title}</h3>
+                          <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">{summary}</p>
+                          {isExpanded && impact && (
+                            <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-2">
+                              <p className="text-xs text-zinc-800 dark:text-zinc-200">
+                                <strong>Practice Impact:</strong> {impact}
+                              </p>
+                              <button
+                                type="button"
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  downloadOfficialDocumentPdf({
+                                    fileName: `legal-brief-${item.slug}.pdf`,
+                                    heading: title,
+                                    subHeading: `${item.linkedCitation} - ${item.publishedDate}`,
+                                    refCode: item.linkedCitation,
+                                    content: `${summary}\n\nPRACTICE IMPACT\n${impact}`,
+                                  });
+                                }}
+                                className="inline-flex min-h-[40px] items-center gap-1 rounded border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-semibold"
+                              >
+                                <Download className="h-3 w-3" />
+                                <span>Official PDF</span>
+                              </button>
+                            </div>
+                          )}
+                        </article>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+
+            {complimentaryTab === 'library' && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setFreeLibSubTab('cases')}
+                    className={`min-h-[44px] rounded-xl px-3.5 py-2 text-xs font-semibold ${
+                      freeLibSubTab === 'cases'
+                        ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                        : 'border border-zinc-200 dark:border-zinc-800'
+                    }`}
+                  >
+                    Case Reports (NLR, SLR, Other)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFreeLibSubTab('statutes')}
+                    className={`min-h-[44px] rounded-xl px-3.5 py-2 text-xs font-semibold ${
+                      freeLibSubTab === 'statutes'
+                        ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                        : 'border border-zinc-200 dark:border-zinc-800'
+                    }`}
+                  >
+                    Statutes, Ordinary & Extraordinary Gazettes
+                  </button>
+                </div>
+
+                {freeLibSubTab === 'cases' ? (
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
                     <div className="lg:col-span-5 space-y-2 max-h-[380px] overflow-y-auto">
-                      {filteredCases.map((c) => (
+                      {cases.map((c) => (
                         <button
                           key={c.id}
                           type="button"
                           onClick={() => setSelectedCaseItem(c)}
-                          className={`w-full rounded-lg border p-3.5 text-left space-y-1 ${
+                          className={`w-full rounded-xl border p-3.5 text-left space-y-1 ${
                             selectedCaseItem?.id === c.id
                               ? 'border-zinc-950 bg-zinc-950 text-white dark:border-white dark:bg-white dark:text-zinc-950'
-                              : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900'
+                              : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950'
                           }`}
                         >
                           <div className="text-[11px] font-mono opacity-75">
                             {c.series} · {c.citation} · {c.court}
                           </div>
                           <div className="text-xs font-bold">{c.caseName}</div>
-                          <p className="text-[11px] opacity-80 line-clamp-2">
-                            {tr(c as unknown as Record<string, unknown>, 'held', lang)}
-                          </p>
                         </button>
                       ))}
                     </div>
-
-                    <div className="lg:col-span-7 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 space-y-3 text-xs">
+                    <div className="lg:col-span-7 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-3 text-xs">
                       {selectedCaseItem ? (
                         <>
                           <div className="flex flex-wrap items-start justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-2">
                             <div>
-                              <div className="font-mono text-zinc-500">
-                                {selectedCaseItem.citation} · {selectedCaseItem.court}
-                              </div>
+                              <div className="font-mono text-zinc-500">{selectedCaseItem.citation}</div>
                               <h4 className="text-sm font-bold text-zinc-950 dark:text-white">
                                 {selectedCaseItem.caseName}
                               </h4>
@@ -1413,433 +2562,99 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
                                   ].join('\n\n'),
                                 })
                               }
-                              className="inline-flex items-center gap-1 rounded border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-semibold"
+                              className="inline-flex min-h-[40px] items-center gap-1 rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-[11px] font-semibold"
                             >
                               <Download className="h-3 w-3" />
-                              <span>Official PDF</span>
+                              <span>Official PDF ({lang.toUpperCase()})</span>
                             </button>
                           </div>
-                          <div>
-                            <div className="font-semibold">Held</div>
-                            <p className="text-zinc-600 dark:text-zinc-300 mt-0.5">
-                              {tr(selectedCaseItem as unknown as Record<string, unknown>, 'held', lang)}
-                            </p>
-                          </div>
-                          <div>
-                            <div className="font-semibold">Ratio Decidendi</div>
-                            <p className="text-zinc-600 dark:text-zinc-300 mt-0.5">
-                              {tr(selectedCaseItem as unknown as Record<string, unknown>, 'ratio', lang)}
-                            </p>
-                          </div>
-                          <div>
-                            <div className="font-semibold">Facts & Reasoning</div>
-                            <p className="text-zinc-600 dark:text-zinc-400 mt-0.5">
-                              {tr(selectedCaseItem as unknown as Record<string, unknown>, 'facts', lang)}{' '}
-                              {tr(selectedCaseItem as unknown as Record<string, unknown>, 'reasoning', lang)}
-                            </p>
-                          </div>
+                          <p className="text-zinc-700 dark:text-zinc-300 leading-relaxed">
+                            <strong>Held:</strong> {tr(selectedCaseItem as unknown as Record<string, unknown>, 'held', lang)}
+                          </p>
+                          <p className="text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                            <strong>Ratio:</strong> {tr(selectedCaseItem as unknown as Record<string, unknown>, 'ratio', lang)}
+                          </p>
                         </>
                       ) : (
-                        <p className="text-zinc-500">Select a case digest on the left.</p>
+                        <p className="text-zinc-500">Select a Case Report on the left.</p>
                       )}
                     </div>
                   </div>
-                </div>
-              )}
-
-              {studyCat === 'statutes' && (
-                <div className="space-y-3">
-                  <div className="flex flex-wrap gap-1.5">
-                    {(
-                      [
-                        ['all', 'All Materials'],
-                        ['ordinance', 'Ordinances'],
-                        ['act', 'Acts & Constitution'],
-                        ['amendment', 'Amendments'],
-                        ['gazette', 'Ordinary Gazettes'],
-                        ['extraordinary', 'Extraordinary Gazettes'],
-                        ['hazard_circular', 'Hazards & Gov Circulars'],
-                      ] as const
-                    ).map(([cat, lbl]) => (
-                      <button
-                        key={cat}
-                        type="button"
-                        onClick={() => setStatuteFilter(cat)}
-                        className={`rounded px-2.5 py-1 text-[11px] font-semibold ${
-                          statuteFilter === cat
-                            ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
-                            : 'border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900'
-                        }`}
-                      >
-                        {lbl}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {filteredStatutes.map((st) => {
-                      const stTitle = tr(st as unknown as Record<string, unknown>, 'title', lang);
-                      const stBody = tr(st as unknown as Record<string, unknown>, 'summary', lang);
-                      return (
-                        <button
-                          key={`st-${st.id}`}
-                          type="button"
-                          onClick={() =>
-                            setSelectedStatuteItem({
-                              title: stTitle,
-                              ref: `${st.category.toUpperCase()} - ${st.actNumber}`,
-                              body: stBody,
-                            })
-                          }
-                          className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3.5 text-left space-y-1 hover:border-zinc-400"
-                        >
-                          <div className="text-[10px] font-mono uppercase text-zinc-500">
-                            {st.category} · {st.actNumber}
-                          </div>
-                          <div className="text-xs font-bold">{stTitle}</div>
-                          <p className="text-xs text-zinc-600 dark:text-zinc-400 line-clamp-2">{stBody}</p>
-                        </button>
-                      );
-                    })}
-                    {filteredGazettes.map((g) => {
-                      const gTitle = tr(g as unknown as Record<string, unknown>, 'title', lang);
-                      const gBody = tr(g as unknown as Record<string, unknown>, 'summary', lang);
-                      return (
-                        <button
-                          key={`gz-${g.id}`}
-                          type="button"
-                          onClick={() =>
-                            setSelectedStatuteItem({
-                              title: gTitle,
-                              ref: `${g.type.toUpperCase()} - ${g.gazetteNumber} (${g.publishedDate})`,
-                              body: gBody,
-                            })
-                          }
-                          className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3.5 text-left space-y-1 hover:border-zinc-400"
-                        >
-                          <div className="text-[10px] font-mono uppercase text-zinc-500">
-                            {g.type} · {g.gazetteNumber}
-                          </div>
-                          <div className="text-xs font-bold">{gTitle}</div>
-                          <p className="text-xs text-zinc-600 dark:text-zinc-400 line-clamp-2">{gBody}</p>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {selectedStatuteItem && (
-                    <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 space-y-2 text-xs">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <div className="font-mono text-zinc-500">{selectedStatuteItem.ref}</div>
-                          <h4 className="text-sm font-bold text-zinc-950 dark:text-white">
-                            {selectedStatuteItem.title}
-                          </h4>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            downloadOfficialDocumentPdf({
-                              fileName: 'statute-reference.pdf',
-                              heading: selectedStatuteItem.title,
-                              subHeading: selectedStatuteItem.ref,
-                              refCode: selectedStatuteItem.ref,
-                              content: selectedStatuteItem.body,
-                            })
-                          }
-                          className="inline-flex items-center gap-1 rounded border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-semibold"
-                        >
-                          <Download className="h-3 w-3" />
-                          <span>Official PDF</span>
-                        </button>
-                      </div>
-                      <p className="leading-relaxed text-zinc-700 dark:text-zinc-300">{selectedStatuteItem.body}</p>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {studyCat === 'assistant' && (
-                <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-3">
-                    <div className="text-xs font-bold flex items-center gap-1.5">
-                      <MessageSquare className="h-4 w-4" />
-                      <span>Student AI Assistant (Diploma to PhD Educational Collaboration)</span>
-                    </div>
-                    <select
-                      value={studentLevel}
-                      onChange={(e) => setStudentLevel(e.target.value)}
-                      className="rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 text-xs font-semibold"
-                    >
-                      <option value="Diploma">Diploma in Law</option>
-                      <option value="LL.B / Sri Lanka Law College">LL.B / Sri Lanka Law College</option>
-                      <option value="LL.M">LL.M / Postgraduate</option>
-                      <option value="PhD / Comparative Research">PhD / Comparative Legal Research</option>
-                    </select>
-                  </div>
-
-                  <form onSubmit={handleAskStudentAi} className="flex flex-wrap gap-2">
-                    <input
-                      type="text"
-                      value={studentQuestion}
-                      onChange={(e) => setStudentQuestion(e.target.value)}
-                      placeholder="Ask any Diploma to PhD legal question (citations, ratio decidendi, statutory interpretation)..."
-                      className="flex-1 min-w-[240px] rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-xs"
-                    />
-                    <button
-                      type="submit"
-                      disabled={studentBusy}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-semibold text-white dark:text-zinc-950 disabled:opacity-60"
-                    >
-                      <Send className="h-3.5 w-3.5" />
-                      <span>{studentBusy ? 'Researching...' : 'Ask AI'}</span>
-                    </button>
-                  </form>
-
-                  {studentError && (
-                    <p className="text-xs text-red-600 dark:text-red-400">{studentError}</p>
-                  )}
-
-                  {studentSessions.length > 0 ? (
-                    <div className="space-y-3 max-h-[380px] overflow-y-auto">
-                      {studentSessions.map((entry) => (
-                        <div
-                          key={entry.id}
-                          className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-3.5 space-y-2 text-xs"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="font-mono text-[10px] text-zinc-500">
-                              {entry.subSector} · {entry.language.toUpperCase()}
-                            </span>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {statutes.slice(0, 6).map((st) => {
+                        const stTitle = tr(st as unknown as Record<string, unknown>, 'title', lang);
+                        const stBody = tr(st as unknown as Record<string, unknown>, 'summary', lang);
+                        return (
+                          <div
+                            key={`free-st-${st.id}`}
+                            className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-2"
+                          >
+                            <div className="text-[10px] font-mono uppercase text-zinc-500">
+                              {st.category} · {st.actNumber}
+                            </div>
+                            <div className="text-xs font-bold text-zinc-950 dark:text-white">{stTitle}</div>
+                            <p className="text-xs text-zinc-600 dark:text-zinc-400 line-clamp-2">{stBody}</p>
                             <button
                               type="button"
                               onClick={() =>
                                 downloadOfficialDocumentPdf({
-                                  fileName: `study-brief-${entry.id}.pdf`,
-                                  heading: entry.title,
-                                  subHeading: `Academic Level: ${entry.subSector}`,
-                                  refCode: entry.subSector,
-                                  content: `QUESTION\n${entry.promptText}\n\nANALYSIS\n${entry.responseText}`,
+                                  fileName: `statute-${st.id}.pdf`,
+                                  heading: stTitle,
+                                  subHeading: `${st.category.toUpperCase()} - ${st.actNumber}`,
+                                  refCode: st.actNumber,
+                                  content: stBody,
                                 })
                               }
-                              className="inline-flex items-center gap-1 rounded border border-zinc-300 dark:border-zinc-700 px-2 py-0.5 text-[10px] font-semibold"
+                              className="inline-flex min-h-[36px] items-center gap-1 rounded border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-semibold"
                             >
                               <Download className="h-3 w-3" />
-                              <span>Study Note</span>
+                              <span>Official PDF ({lang.toUpperCase()})</span>
                             </button>
                           </div>
-                          <div className="font-bold text-zinc-950 dark:text-white">{entry.promptText}</div>
-                          <pre className="whitespace-pre-wrap font-sans text-zinc-700 dark:text-zinc-300 leading-relaxed">
-                            {entry.responseText}
-                          </pre>
-                        </div>
-                      ))}
+                        );
+                      })}
+                      {gazettes.slice(0, 4).map((g) => {
+                        const gTitle = tr(g as unknown as Record<string, unknown>, 'title', lang);
+                        const gBody = tr(g as unknown as Record<string, unknown>, 'summary', lang);
+                        return (
+                          <div
+                            key={`free-gz-${g.id}`}
+                            className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-2"
+                          >
+                            <div className="text-[10px] font-mono uppercase text-zinc-500">
+                              {g.type} Gazette · {g.gazetteNumber} ({g.publishedDate})
+                            </div>
+                            <div className="text-xs font-bold text-zinc-950 dark:text-white">{gTitle}</div>
+                            <p className="text-xs text-zinc-600 dark:text-zinc-400 line-clamp-2">{gBody}</p>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                downloadOfficialDocumentPdf({
+                                  fileName: `gazette-${g.id}.pdf`,
+                                  heading: gTitle,
+                                  subHeading: `${g.type.toUpperCase()} - ${g.gazetteNumber}`,
+                                  refCode: g.gazetteNumber,
+                                  content: gBody,
+                                })
+                              }
+                              className="inline-flex min-h-[36px] items-center gap-1 rounded border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-semibold"
+                            >
+                              <Download className="h-3 w-3" />
+                              <span>Official PDF ({lang.toUpperCase()})</span>
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
-                  ) : (
-                    <div className="rounded-lg border border-dashed border-zinc-300 dark:border-zinc-700 p-4 text-xs text-zinc-500">
-                      Ask a doctrinal, statutory, or comparative law question above to generate structured citations and downloadable study notes.
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-            </>
-          )}
-        </div>
-      </section>
-
-      {/* 3. FIVE FUNCTIONAL STANDALONE OR BUNDLED ADD-ON PLUGINS */}
-      <section
-        id="premium-plugins-section"
-        className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 sm:p-6 space-y-4"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-base font-bold text-zinc-950 dark:text-white">
-              5 Functional Add-On Tools (Reader · Generator · Translators · Dictionary)
-            </h2>
-            <p className="text-xs text-zinc-500 mt-0.5">
-              Purchasable standalone (LKR 299 Monthly / LKR 1,299 Half an Year / LKR 2,499 Annual) without any Primary Desk, or bundled with your desks.
-            </p>
-          </div>
-          <span className="font-mono tabular-nums text-[11px] text-zinc-500">
-            {subStatus.activeAddons.length} of 5 Add-ons Active
-          </span>
-        </div>
-
-        <div className="flex flex-wrap gap-2">
-          {addons.map((a) => {
-            const owned = activeAddonSet.has(a.id);
-            return (
-              <button
-                key={a.id}
-                type="button"
-                onClick={() => setActiveAddonTab(a.id)}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold ${
-                  activeAddonTab === a.id
-                    ? 'border-zinc-950 bg-zinc-950 text-white dark:border-white dark:bg-white dark:text-zinc-950'
-                    : 'border-zinc-200 dark:border-zinc-800 hover:border-zinc-400'
-                }`}
-              >
-                {a.icon}
-                <span>{a.name[lang]}</span>
-                {owned && (
-                  <span className="ml-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-mono font-bold text-emerald-500">
-                    ON
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-3">
-            <div>
-              <h3 className="text-sm font-bold">{currentAddonObj.name[lang]}</h3>
-              <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5">{currentAddonObj.desc[lang]}</p>
-            </div>
-            <button
-              type="button"
-              disabled={addonBusy}
-              onClick={() => handleToggleSingleAddon(currentAddonObj.id)}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-mono tabular-nums font-semibold shrink-0 ${
-                activeAddonSet.has(currentAddonObj.id)
-                  ? 'border border-emerald-500 text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/30'
-                  : 'bg-zinc-950 dark:bg-white text-white dark:text-zinc-950'
-              }`}
-            >
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              <span>
-                {addonBusy
-                  ? 'Updating...'
-                  : activeAddonSet.has(currentAddonObj.id)
-                    ? 'Add-On Active (Click to Disable)'
-                    : `Activate Standalone (LKR ${ADDON_PRICES_LKR[currentAddonObj.id][cycle].toLocaleString()}.00 / ${BILLING_CYCLES[cycle].labelEn})`}
-              </span>
-            </button>
-          </div>
-
-          {activeAddonSet.has(currentAddonObj.id) ? (
-            <ProPluginsAndLibrary activeTab={ADDON_TO_PLUGIN_TAB[activeAddonTab]} />
-          ) : (
-            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 flex flex-wrap items-center justify-between gap-4">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2 text-xs font-bold text-zinc-950 dark:text-white">
-                  <Lock className="h-4 w-4" />
-                  <span>
-                    {subStatus.isExpired
-                      ? `Subscription Expired - Renew "${currentAddonObj.name[lang]}"`
-                      : `Activate "${currentAddonObj.name[lang]}" Standalone or Bundled`}
-                  </span>
-                </div>
-                <p className="text-xs font-mono tabular-nums text-zinc-500">
-                  Monthly: LKR 299.00 | Half an Year: LKR 1,299.00 | Annual: LKR 2,499.00 - Works with 0 Primary Desks
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={addonBusy}
-                onClick={() => handleToggleSingleAddon(currentAddonObj.id)}
-                className="rounded-lg bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-mono tabular-nums font-semibold text-white dark:text-zinc-950 hover:opacity-90"
-              >
-                {`Activate Standalone Now (LKR ${ADDON_PRICES_LKR[currentAddonObj.id][cycle].toLocaleString()}.00)`}
-              </button>
-            </div>
-          )}
-        </div>
-      </section>
-
-      {/* 4. FREE-FOR-PREMIUM FEATURES: LEGAL NEWS CHANNEL & TRENDING LEGAL TOPICS */}
-      <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 sm:p-6 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 dark:border-zinc-800 pb-4">
-          <div>
-            <div className="text-[11px] font-mono text-zinc-500 flex items-center gap-1.5">
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>INCLUDED FREE FOR PREMIUM SUBSCRIBERS · SRI LANKA & WORLDWIDE</span>
-            </div>
-            <h2 className="text-base font-bold text-zinc-950 dark:text-white mt-0.5">
-              Legal News Channel & Trending Legal Topics
-            </h2>
-          </div>
-
-          <div className="flex gap-1.5">
-            <button
-              type="button"
-              onClick={() => setNewsTab('news')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ${
-                newsTab === 'news'
-                  ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
-                  : 'border border-zinc-200 dark:border-zinc-800'
-              }`}
-            >
-              <Newspaper className="h-3.5 w-3.5" />
-              <span>Legal News Channel</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setNewsTab('trending')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ${
-                newsTab === 'trending'
-                  ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
-                  : 'border border-zinc-200 dark:border-zinc-800'
-              }`}
-            >
-              <TrendingUp className="h-3.5 w-3.5" />
-              <span>Trending Legal Topics</span>
-            </button>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {news
-            .filter((n) => n.kind === newsTab)
-            .map((item) => {
-              const title = tr(item as unknown as Record<string, unknown>, 'title', lang);
-              const summary = tr(item as unknown as Record<string, unknown>, 'summary', lang);
-              const impact = tr(item as unknown as Record<string, unknown>, 'impact', lang);
-              const isExpanded = expandedNewsId === item.id;
-              return (
-                <article
-                  key={item.id}
-                  onClick={() => setExpandedNewsId(isExpanded ? null : item.id)}
-                  className="cursor-pointer rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-2 hover:border-zinc-400"
-                >
-                  <div className="flex items-center justify-between text-[11px] font-mono text-zinc-500">
-                    <span>{item.linkedCitation}</span>
-                    <span>{item.publishedDate}</span>
                   </div>
-                  <h3 className="text-sm font-bold text-zinc-950 dark:text-white">{title}</h3>
-                  <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">{summary}</p>
-                  {isExpanded && impact && (
-                    <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-2">
-                      <p className="text-xs text-zinc-800 dark:text-zinc-200">
-                        <strong>Practice Impact:</strong> {impact}
-                      </p>
-                      <button
-                        type="button"
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          downloadOfficialDocumentPdf({
-                            fileName: `legal-brief-${item.slug}.pdf`,
-                            heading: title,
-                            subHeading: `${item.linkedCitation} - ${item.publishedDate}`,
-                            refCode: item.linkedCitation,
-                            content: `${summary}\n\nPRACTICE IMPACT\n${impact}`,
-                          });
-                        }}
-                        className="inline-flex items-center gap-1 rounded border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-semibold"
-                      >
-                        <Download className="h-3 w-3" />
-                        <span>Brief</span>
-                      </button>
-                    </div>
-                  )}
-                </article>
-              );
-            })}
-        </div>
-      </section>
+                )}
+              </div>
+            )}
+          </section>
+        </>
+      )}
     </main>
   );
 };

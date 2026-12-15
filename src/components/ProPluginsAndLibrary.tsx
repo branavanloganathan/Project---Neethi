@@ -391,7 +391,7 @@ export const ProPluginsAndLibrary: React.FC<{ activeTab: ProPluginTab }> = ({ ac
               type="text"
               value={docTitle}
               onChange={(e) => setDocTitle(e.target.value)}
-              placeholder="Document title (e.g., B-Report / Lease Agreement)"
+              placeholder="Document title (Example: B-Report / Lease Agreement)"
               className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent px-3 py-2 text-xs"
             />
             <textarea
@@ -673,7 +673,7 @@ export const ProPluginsAndLibrary: React.FC<{ activeTab: ProPluginTab }> = ({ ac
               placeholder={
                 isDoc
                   ? 'Paste full legal deed, IB extract, plaint, or contract clauses preserving numbering...'
-                  : 'Enter a legal clause, Latin maxim (e.g., Uberrima Fides, Lis Pendens), or statutory phrase...'
+                  : 'Enter a legal clause, Latin maxim (Example: Uberrima Fides, Lis Pendens), or statutory phrase...'
               }
               className="w-full rounded-xl border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 p-3 text-xs"
             />
@@ -774,7 +774,7 @@ export const ProPluginsAndLibrary: React.FC<{ activeTab: ProPluginTab }> = ({ ac
             type="text"
             value={customTermInput}
             onChange={(e) => setCustomTermInput(e.target.value)}
-            placeholder="Lookup any custom legal term or Latin maxim via AI (e.g., Res Judicata, Nemo Dat, Ultra Vires)..."
+            placeholder="Lookup any custom legal term or Latin maxim via AI (Example: Res Judicata, Nemo Dat, Ultra Vires)..."
             className="flex-1 min-w-[220px] rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs"
           />
           <button

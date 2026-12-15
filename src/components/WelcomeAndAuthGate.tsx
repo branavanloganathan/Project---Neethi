@@ -98,7 +98,7 @@ export const WelcomeAndAuthGate: React.FC<WelcomeAndAuthGateProps> = ({ onEntere
       return;
     }
     if (!validatePhone(contactPhone)) {
-      setGateError('Please enter a valid Contact Phone number (9 to 15 digits, e.g. +94 77 123 4567).');
+      setGateError('Please enter a valid Contact Phone number (9 to 15 digits, Example: +94 77 123 4567).');
       return;
     }
     if (contactAddress.trim().length < 5) {
@@ -405,7 +405,7 @@ export const WelcomeAndAuthGate: React.FC<WelcomeAndAuthGateProps> = ({ onEntere
                       required
                       value={firstName}
                       onChange={(e) => setFirstName(e.target.value)}
-                      placeholder="e.g. Nimal"
+                      placeholder="Example: Nimal"
                       className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm outline-none focus:border-zinc-950 dark:focus:border-white"
                     />
                   </div>
@@ -419,7 +419,7 @@ export const WelcomeAndAuthGate: React.FC<WelcomeAndAuthGateProps> = ({ onEntere
                       required
                       value={lastName}
                       onChange={(e) => setLastName(e.target.value)}
-                      placeholder="e.g. Perera"
+                      placeholder="Example: Perera"
                       className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm outline-none focus:border-zinc-950 dark:focus:border-white"
                     />
                   </div>

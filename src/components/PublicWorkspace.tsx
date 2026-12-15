@@ -43,10 +43,12 @@ import {
   downloadComplaintPackPdf,
   downloadOfflineUserGuidePdf,
   downloadOfficialDocumentPdf,
-  generateOfficialDocumentPdfBlobUrl,
+  renderOfficialDocumentPdfPreviewImages,
 } from '../lib/pdf';
 import type { TranslatablePublicSectionsPayload } from '../lib/gemini';
 import {
+  PUBLIC_DOC_FEE_LKR,
+  getSubscriptionStatus,
   requestLiveDeviceGps,
   resolveNearestDistrictFromCoords,
   type LiveGpsResolution,
@@ -370,6 +372,8 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
   } = useApp();
   const t = UI_TEXT[lang];
   const liveClock = useLiveDateTime(lang);
+  const publicSubStatus = getSubscriptionStatus(profile || {});
+  const isProFeeWaived = publicSubStatus.isEntitled;
 
   const [rightsMaps, setRightsMaps] = useState<RightsMapItem[]>([]);
   const [matters, setMatters] = useState<MatterRecord[]>([]);
@@ -430,7 +434,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
   const [loadingDistrict, setLoadingDistrict] = useState(false);
   const [showAllBranches, setShowAllBranches] = useState(false);
 
-  // Step 4 - Documentation Facts, Chronology Matrix & LKR 500 Unlock
+  // Step 4 - Documentation Facts, Chronology Matrix & LKR 299 Unlock (LKR 0 via Premium)
   const [facts, setFacts] = useState({
     complainantName: '',
     complainantAddress: '',
@@ -452,7 +456,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
   const [docPack, setDocPack] = useState<DocPackEntry[]>([]);
   const [selectedDocIdx, setSelectedDocIdx] = useState(0);
   const [previewDoc, setPreviewDoc] = useState<DocPackEntry | null>(null);
-  const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
+  const [previewPageImages, setPreviewPageImages] = useState<string[]>([]);
   const [previewPdfLoading, setPreviewPdfLoading] = useState(false);
   const [verifyingDocId, setVerifyingDocId] = useState<string | null>(null);
   const [editingDocId, setEditingDocId] = useState<string | null>(null);
@@ -1217,7 +1221,9 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
       setCheckoutMsg(
         res.alreadyUnlocked
           ? `Regenerated all ${preparedPack.length} official documents.`
-          : `Paid LKR 500 (${res.transaction?.gatewayRef || 'PAID'}). Your ${preparedPack.length} official documents are ready for review.`
+          : isProFeeWaived
+            ? `Included Free (LKR 0 - Premium Subscriber Waiver). Your ${preparedPack.length} official documents are ready for review.`
+            : `Paid LKR ${PUBLIC_DOC_FEE_LKR} (${res.transaction?.gatewayRef || 'PAID'}). Your ${preparedPack.length} official documents are ready for review.`
       );
       await refreshProfile();
       await refreshNotifications();
@@ -1809,39 +1815,32 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
     apiFetch,
   ]);
 
-  // Real PDF Blob URL generator for Document Pack "View" modal
+  // Multi-page A4 Canvas Image Generator for Document Pack "View" modal (iframe-sandbox safe)
   useEffect(() => {
     let active = true;
-    let createdUrl: string | null = null;
     if (!previewDoc) {
-      setPreviewPdfUrl(null);
+      setPreviewPageImages([]);
       setPreviewPdfLoading(false);
       return;
     }
     setPreviewPdfLoading(true);
-    generateOfficialDocumentPdfBlobUrl({
+    renderOfficialDocumentPdfPreviewImages({
       fileName: `${previewDoc.id || 'document'}.pdf`,
       heading: previewDoc.title,
       subHeading: areaTitle || 'Formal Legal Submission',
       content: previewDoc.content,
     })
-      .then(({ blobUrl }) => {
-        if (!active) {
-          URL.revokeObjectURL(blobUrl);
-          return;
-        }
-        createdUrl = blobUrl;
-        setPreviewPdfUrl(blobUrl);
+      .then(({ pageImages }) => {
+        if (active) setPreviewPageImages(pageImages);
       })
       .catch(() => {
-        if (active) setPreviewPdfUrl(null);
+        if (active) setPreviewPageImages([]);
       })
       .finally(() => {
         if (active) setPreviewPdfLoading(false);
       });
     return () => {
       active = false;
-      if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
   }, [previewDoc, areaTitle]);
 
@@ -2062,7 +2061,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
   );
 
   return (
-    <main className="mx-auto max-w-[1280px] px-4 py-6 pb-24 md:px-6 space-y-6">
+    <main className="mx-auto max-w-[1600px] px-3 py-5 pb-24 sm:px-6 space-y-6">
       {currentWindow === 1 && (
         <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-950 text-white px-5 py-4 flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -2074,9 +2073,6 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                   ? 'இலங்கை பொது சட்ட உதவி - வரம்பற்ற இலவச கேள்விகள் மற்றும் அதிகாரப்பூர்வ ஆவணங்கள்.'
                   : 'Public Tier legal assistance - unlimited free legal inquiries and formal complaint preparation.'}
             </p>
-          </div>
-          <div className="text-[11px] font-mono text-zinc-300 border border-zinc-800 rounded-lg px-3 py-1.5">
-            {liveClock.fullStamp}
           </div>
         </section>
       )}
@@ -2480,7 +2476,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                       type="text"
                       value={flagReason}
                       onChange={(e) => setFlagReason(e.target.value)}
-                      placeholder="e.g., wrong deadline or outdated section"
+                      placeholder="Example: wrong deadline or outdated section"
                       className="flex-1 min-w-[200px] rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-xs"
                     />
                     <button
@@ -2770,7 +2766,9 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
             ) : (
               <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 p-4 space-y-2">
                 <div className="text-xs font-bold uppercase tracking-wider text-zinc-500">
-                  Documents Prepared Under LKR 500 Unlock For This Complaint
+                  {isProFeeWaived
+                    ? 'Documents Prepared Free (LKR 0 - Premium Waiver) For This Complaint'
+                    : `Documents Prepared Under LKR ${PUBLIC_DOC_FEE_LKR} Documentation Process`}
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {activeArea.docTemplates.map((tpl) => (
@@ -2874,7 +2872,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                     type="text"
                     value={facts.claimAmountLkr}
                     onChange={(e) => setFacts({ ...facts, claimAmountLkr: e.target.value })}
-                    placeholder="e.g. 185,000"
+                    placeholder="Example: 185,000"
                     className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs"
                   />
                 </div>
@@ -2949,16 +2947,16 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                 type="text"
                 value={facts.reliefRequested}
                 onChange={(e) => setFacts({ ...facts, reliefRequested: e.target.value })}
-                placeholder="e.g. Full refund of LKR 185,000 or reinstatement + unpaid salary"
+                placeholder="Example: Full refund of LKR 185,000 or reinstatement + unpaid salary"
                 className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs"
               />
             </div>
 
-            {/* Single LKR 500 Fixed Fee Unlock */}
+            {/* Single LKR 299 Fixed Fee Unlock (LKR 0 for Active Premium Subscribers) */}
             <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-bold">
-                  {activeMatter?.documentUnlocked ? (
+                  {activeMatter?.documentUnlocked || isProFeeWaived ? (
                     <Unlock className="h-4 w-4 text-zinc-950 dark:text-white" />
                   ) : (
                     <Lock className="h-4 w-4 text-zinc-500" />
@@ -2966,11 +2964,13 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                   <span>
                     {activeMatter?.documentUnlocked
                       ? 'This Complaint is Unlocked - Regenerate Pack at LKR 0'
-                      : 'LKR 500 Fixed Charge (Unlocks Full Document Pack)'}
+                      : isProFeeWaived
+                        ? 'Active Premium Benefit - Fee Waived to LKR 0'
+                        : `LKR ${PUBLIC_DOC_FEE_LKR} Fixed Charge (Unlocks Full Document Pack)`}
                   </span>
                 </div>
 
-                {!activeMatter?.documentUnlocked && (
+                {!activeMatter?.documentUnlocked && !isProFeeWaived && (
                   <div className="flex items-center gap-1.5">
                     {(['card', 'lankaqr', 'wallet'] as const).map((m) => (
                       <button
@@ -2994,7 +2994,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                 type="button"
                 disabled={checkoutBusy}
                 onClick={handlePayAndUnlockPack}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-zinc-950 dark:bg-white px-4 py-2.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90 disabled:opacity-60"
+                className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg bg-zinc-950 dark:bg-white px-4 py-2.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90 disabled:opacity-60"
               >
                 <CreditCard className="h-4 w-4" />
                 <span>
@@ -3002,7 +3002,9 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                     ? 'Generating Official Document Pack...'
                     : activeMatter?.documentUnlocked
                       ? t.unlockedAlreadyBtn
-                      : t.unlockBtn}
+                      : isProFeeWaived
+                        ? t.unlockFreeProBtn
+                        : t.unlockBtn}
                 </span>
               </button>
 
@@ -3018,7 +3020,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                   Complaint Document Pack ({activeArea.docTemplates.length} Documents)
                 </h3>
                 <p className="text-[11px] text-zinc-500 mt-0.5">
-                  Each document below is individually locked for view, download, print, and share until payment completes.
+                  Each document below is individually locked for view, download, print, and share until Documentation Process completes.
                 </p>
               </div>
 
@@ -3038,7 +3040,13 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                         </div>
                         <span className="inline-flex items-center gap-1 rounded border border-zinc-300 dark:border-zinc-700 px-2 py-0.5 text-[10px] font-mono text-zinc-600 dark:text-zinc-400 shrink-0">
                           {unlocked ? <Unlock className="h-3 w-3" /> : <Lock className="h-3 w-3" />}
-                          <span>{unlocked ? 'Unlocked' : 'Locked · LKR 500'}</span>
+                          <span>
+                            {unlocked
+                              ? 'Unlocked'
+                              : isProFeeWaived
+                                ? 'Included Free (Premium)'
+                                : `Locked · LKR ${PUBLIC_DOC_FEE_LKR}`}
+                          </span>
                         </span>
                       </div>
                       <div className="flex flex-wrap gap-1.5 text-[10px] font-medium text-zinc-500">
@@ -3062,7 +3070,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
               <button
                 type="button"
                 onClick={() => goToWindow(5)}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-zinc-950 dark:bg-white px-4 py-2.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90"
+                className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-lg bg-zinc-950 dark:bg-white px-4 py-2.5 text-xs font-semibold text-white dark:text-zinc-950 hover:opacity-90"
               >
                 <span>Open Complaint Document Pack</span>
                 <ArrowRight className="h-4 w-4" />
@@ -3078,14 +3086,14 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
           {docPack.length === 0 ? (
             <div className="py-10 text-center space-y-3">
               <p className="text-sm text-zinc-600 dark:text-zinc-400">
-                Complete Documentation & LKR 500 Fee first to generate and unlock your official complaint documents.
+                Complete Documentation Process first to generate and unlock your official complaint documents.
               </p>
               <button
                 type="button"
                 onClick={() => setCurrentWindow(4)}
                 className="rounded-lg bg-zinc-950 dark:bg-white px-4 py-2 text-xs font-semibold text-white dark:text-zinc-950"
               >
-                Go to Documentation & LKR 500 Fee
+                Go to Documentation Process
               </button>
             </div>
           ) : (
@@ -3227,7 +3235,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                               type="text"
                               value={revisionInstruction}
                               onChange={(e) => setRevisionInstruction(e.target.value)}
-                              placeholder="e.g. Correct invoice number to INV-4421 or change respondent address..."
+                              placeholder="Example: Correct invoice number to INV-4421 or change respondent address..."
                               className="flex-1 min-w-[220px] rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-xs"
                             />
                             <button
@@ -3304,20 +3312,33 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                   </div>
                 </div>
 
-                {/* Embedded Standard A4 PDF Viewer */}
-                <div className="bg-zinc-100 p-3 sm:p-4">
+                {/* Embedded Multi-Page Standard A4 Preview Sheets */}
+                <div className="bg-zinc-200 dark:bg-zinc-900 p-3 sm:p-5 max-h-[74vh] overflow-y-auto space-y-4">
                   {previewPdfLoading ? (
-                    <div className="flex h-[68vh] items-center justify-center rounded-lg border border-zinc-200 bg-white text-xs text-zinc-500">
-                      Rendering formatted A4 PDF preview...
+                    <div className="flex h-[60vh] items-center justify-center rounded-lg border border-zinc-200 bg-white text-xs text-zinc-500">
+                      Rendering formatted A4 document sheets...
                     </div>
-                  ) : previewPdfUrl ? (
-                    <iframe
-                      src={previewPdfUrl}
-                      title={cleanOfficialText(previewDoc.title)}
-                      className="h-[68vh] w-full rounded-lg border border-zinc-300 bg-white"
-                    />
+                  ) : previewPageImages.length > 0 ? (
+                    previewPageImages.map((imgSrc, pageIndex) => (
+                      <div
+                        key={`pdf-sheet-${pageIndex}`}
+                        className="mx-auto max-w-3xl rounded-lg border border-zinc-300 bg-white shadow-md overflow-hidden"
+                      >
+                        <div className="flex items-center justify-between border-b border-zinc-200 bg-zinc-50 px-4 py-1.5 text-[11px] font-mono text-zinc-500">
+                          <span>{cleanOfficialText(previewDoc.title)}</span>
+                          <span>
+                            Page {pageIndex + 1} of {previewPageImages.length}
+                          </span>
+                        </div>
+                        <img
+                          src={imgSrc}
+                          alt={`${cleanOfficialText(previewDoc.title)} - Page ${pageIndex + 1}`}
+                          className="w-full h-auto block select-none"
+                        />
+                      </div>
+                    ))
                   ) : (
-                    <div className="max-h-[68vh] overflow-y-auto rounded-lg border border-zinc-200 bg-white p-8 text-zinc-950 font-serif space-y-4">
+                    <div className="mx-auto max-w-3xl rounded-lg border border-zinc-200 bg-white p-6 sm:p-8 text-zinc-950 font-serif space-y-4">
                       <div className="flex items-center justify-between border-b-2 border-zinc-950 pb-2 text-xs font-sans">
                         <span className="font-bold uppercase">{displayAreaTitle}</span>
                         <span>Date: {liveClock.fullStamp.slice(0, 16)}</span>
@@ -4126,7 +4147,7 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                     type="text"
                     value={outcomeNotes}
                     onChange={(e) => setOutcomeNotes(e.target.value)}
-                    placeholder="e.g. Refund received, mediation settled, or filed in court"
+                    placeholder="Example: Refund received, mediation settled, or filed in court"
                     className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs"
                   />
                 </div>

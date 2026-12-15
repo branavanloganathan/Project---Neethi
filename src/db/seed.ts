@@ -1,4 +1,4 @@
-import { count, eq, sql } from 'drizzle-orm';
+import { count, eq, inArray, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   caseReports,
@@ -82,16 +82,24 @@ export async function ensureSeeded() {
       })
       .from(rightsMaps)
       .where(eq(rightsMaps.areaSlug, 'consumer-affairs'));
-    const [globalNews] = await db
+    const [staleGlobalNews] = await db
       .select({ id: legalNews.id })
       .from(legalNews)
       .where(eq(legalNews.slug, 'global-ai-evidence-standards-2026'));
+    const [refactoredSlNews] = await db
+      .select({ id: legalNews.id })
+      .from(legalNews)
+      .where(eq(legalNews.slug, 'online-financial-fraud-cid-investigations-2026'));
 
-    if (rightsCount >= 12 && sampleRight?.url && globalNews) {
+    if (rightsCount >= 12 && sampleRight?.url) {
       await sanitizeExistingSeedEmDashes();
       if (dirCount < VERIFIED_LEGAL_DIRECTORY_SEED.length || sampleRight.channel !== 'whatsapp') {
         await syncPublicRegistryAndDirectory();
       }
+      if (!staleGlobalNews && refactoredSlNews) {
+        return;
+      }
+      await syncRefactoredSriLankaNews();
       return;
     }
 
@@ -1265,128 +1273,159 @@ export async function ensureSeeded() {
       ])
       .onConflictDoNothing();
 
+    await syncRefactoredSriLankaNews();
+  } catch (error) {
+    console.error('Seed error:', error);
+    throw new Error('Failed to seed legal corpus.', { cause: error });
+  }
+}
+
+async function syncRefactoredSriLankaNews() {
     // 7. Legal News & Trending Legal Topics
+    await db
+      .delete(legalNews)
+      .where(
+        inArray(legalNews.slug, [
+          'global-ai-evidence-standards-2026',
+          'sri-lanka-pdpa-authority-rollout-2026',
+          'commercial-mediation-act-2026-cost-sanctions',
+        ])
+      );
+
     await db
       .insert(legalNews)
       .values([
         {
-          slug: 'commercial-mediation-act-2026-cost-sanctions',
-          kind: 'trending',
-          publishedDate: '2026-11-24',
-          titleEn: 'Mediation (Civil and Commercial Disputes) Act No. 13 of 2026: Section 11 Cost Sanctions',
-          titleSi: '2026 අංක 13 දරන වාණිජ සමථ පනත: අනවශ්‍ය ප්‍රතික්ෂේප කිරීම්වලට නඩු ගාස්තු දඬුවම්',
-          titleTa: '2026 வர்த்தக சமரசச் சட்டம் இல. 13: பிரிவு 11 செலவுத் தண்டனைகள்',
+          slug: 'commercial-mediation-act-2026-parliament-enactment',
+          kind: 'news',
+          publishedDate: '2026-12-02',
+          titleEn: 'Parliament Enacts Mediation (Civil and Commercial Disputes) Act No. 13 of 2026',
+          titleSi: '2026 අංක 13 දරන සිවිල් සහ වාණිජ ආරවුල් සමථ පනත පාර්ලිමේන්තුවේදී සම්මත වෙයි',
+          titleTa: '2026 சிவில் மற்றும் வர்த்தக பிணக்குகள் சமரசச் சட்டம் இல. 13 பாராளுமன்றத்தில் நிறைவேற்றம்',
           summaryEn:
-            'Under the 2026 Commercial Mediation framework, commercial litigants above LKR 1M who unreasonably refuse pre-trial mediation risk adverse legal cost orders even if successful on merits, while mediated settlements register directly as High Court decrees.',
+            'Parliament enacted comprehensive statutory reform requiring commercial disputes exceeding LKR 1M to undergo pre-trial mediation with Section 11 adverse cost sanctions for unreasonable refusal, and granting High Court decree status to mediated settlements.',
           summarySi:
-            'රු. මිලියන 1ට වැඩි වාණිජ ආරවුල්වලදී පූර්ව නඩු සමථය අසාධාරණ ලෙස ප්‍රතික්ෂේප කරන පාර්ශ්වයන්ට නඩුව දිනුවද නඩු ගාස්තු ගෙවීමේ අවදානම පවතී.',
+            'රු. මිලියන 1ට වැඩි වාණිජ ආරවුල් පූර්ව නඩු සමථයට යොමු කිරීම අනිවාර්ය කරමින් සහ සමථ ගිවිසුම්වලට මහාධිකරණ තීන්දු බලය ලබා දෙමින් පාර්ලිමේන්තුව නව පනත සම්මත කළේය.',
           summaryTa:
-            'ரூ. 1M க்கு மேற்பட்ட வர்த்தகப் பிணக்குகளில் வழக்குக்கு முந்தைய சமரசத்தை நியாயமற்ற முறையில் மறுப்பவர்களுக்கு செலவுத் தண்டனை விதிக்கப்படும்.',
-          impactEn: 'Phase 1 Step 6 Advisor automatically adds a Commercial Mediation refusal risk check for disputes > LKR 1,000,000.',
-          impactSi: 'රු. 1,000,000ට වැඩි ආරවුල් සඳහා 1 අදියරේ 6 පියවරේදී වාණිජ සමථ අවදානම් පරීක්ෂාව ක්‍රියාත්මක වේ.',
-          impactTa: 'ரூ. 1,000,000 க்கு மேற்பட்ட பிணக்குகளுக்கு கட்டம் 1 படி 6 இல் வர்த்தக சமரச அபாயச் சோதனை சேர்க்கப்பட்டுள்ளது.',
-          linkedCitation: 'Act No. 13 of 2026',
-          sourceUrl: 'https://www.moj.gov.lk/',
+            'ரூ. 1M க்கு மேற்பட்ட வர்த்தக பிணக்குகளுக்கு வழக்குக்கு முந்தைய சமரசத்தை கட்டாயமாக்கி, சமரசத் தீர்வுகளுக்கு மேல் நீதிமன்ற தீர்ப்பு அந்தஸ்து வழங்கும் சட்டம் நிறைவேற்றப்பட்டது.',
+          impactEn: 'ADR Desk and Commercial Litigation tracks automatically enforce Section 11 cost-sanction screening.',
+          impactSi: 'ADR සහ වාණිජ නඩු මැදිරි ස්වයංක්‍රීයව 11 වැනි වගන්තියේ නඩු ගාස්තු අවදානම් පරීක්ෂාව ක්‍රියාත්මක කරයි.',
+          impactTa: 'ADR மற்றும் வர்த்தக வழக்குப் பிரிவுகள் தானாகவே பிரிவு 11 செலவு-தண்டனைச் சோதனையைச் செயல்படுத்துகின்றன.',
+          linkedCitation: 'Parliament Act No. 13 of 2026',
+          sourceUrl: 'https://www.parliament.lk/',
         },
         {
           slug: 'chc-50m-pecuniary-threshold-practice',
           kind: 'news',
-          publishedDate: '2026-11-12',
-          titleEn: 'Commercial High Court Filing Audit: LKR 50 Million Threshold vs. Zero-Floor IP & Company Petitions',
-          titleSi: 'වාණිජ මහාධිකරණ නඩු ගොනු කිරීම: රු. මිලියන 50 සීමාව සහ සමාගම්/IP නඩු ව්‍යතිරේකය',
-          titleTa: 'வர்த்தக மேல் நீதிமன்றத் தாக்கல்: ரூ. 50 மில்லியன் எல்லை & கம்பெனி/IP விதிவிலக்குகள்',
+          publishedDate: '2026-11-19',
+          titleEn: 'Supreme Court & Commercial High Court Judgment: LKR 50M Threshold vs. Zero-Floor Company & IP Writs',
+          titleSi: 'ශ්‍රේෂ්ඨාධිකරණ සහ වාණිජ මහාධිකරණ තීන්දුව: රු. මිලියන 50 සීමාව සහ සමාගම්/IP නඩු ව්‍යතිරේකය',
+          titleTa: 'உச்ச & வர்த்தக மேல் நீதிமன்றத் தீர்ப்பு: ரூ. 50M எல்லை & கம்பெனி/IP விதிவிலக்குகள்',
           summaryEn:
-            'Practitioners filing regular commercial breach Plaints in Colombo Commercial High Court must establish claim value exceeding LKR 50 Million and Western Province territorial nexus; Companies Act (ss.224–271) and IP Act (ss.126/170) petitions remain free of any monetary floor.',
+            'In a landmark jurisdictional ruling, the Court reaffirmed that regular commercial Plaints in Colombo Commercial High Court must exceed LKR 50 Million with Western Province nexus, whereas Companies Act (ss.224-271) and IP Act (ss.126/170) petitions carry zero pecuniary floor.',
           summarySi:
-            'සාමාන්‍ය වාණිජ ගිවිසුම් නඩු සඳහා රු. මිලියන 50 ඉක්මවීම සහ බස්නාහිර පළාත් සබැඳියාව අවශ්‍ය වුවද, සමාගම් සහ බුද්ධිමය දේපළ නඩු සඳහා අවම මූල්‍ය සීමාවක් නොමැත.',
+            'සාමාන්‍ය වාණිජ ගිවිසුම් නඩු සඳහා රු. මිලියන 50 ඉක්මවීම අනිවාර්ය වුවද, සමාගම් සහ බුද්ධිමය දේපළ පනත් යටතේ ගොනු කරන නඩු සඳහා මූල්‍ය සීමාවක් නොමැති බව තහවුරු කෙරිණි.',
           summaryTa:
-            'சாதாரண வர்த்தக வழக்குகளுக்கு ரூ. 50M எல்லை மற்றும் மேல் மாகாணத் தொடர்பு அவசியம்; ஆனால் கம்பெனி மற்றும் IP மனுக்களுக்கு நிதி எல்லை இல்லை.',
-          impactEn: 'Phase 2 Jurisdiction Engine routes <= LKR 50M general commercial suits to District Court / Small Claims Court automatically.',
+            'சாதாரண வர்த்தக வழக்குகளுக்கு ரூ. 50M எல்லை அவசியம் என்றாலும், கம்பெனி மற்றும் IP சட்ட மனுக்களுக்கு எவ்வித நிதி எல்லையும் இல்லை எனத் தீர்ப்பளிக்கப்பட்டது.',
+          impactEn: 'Jurisdiction Engine routes <= LKR 50M commercial suits automatically to District or Small Claims Court.',
           impactSi: 'රු. මිලියන 50ට අඩු වාණිජ නඩු ස්වයංක්‍රීයව දිසා හෝ සුළු හිමිකම් අධිකරණයට යොමු කෙරේ.',
-          impactTa: 'ரூ. 50M க்கு உட்பட்ட வர்த்தக வழக்குகள் தானாகவே மாவட்ட அல்லது சிறு கோரிக்கை நீதிமன்றத்திற்கு வழிநடத்தப்படும்.',
+          impactTa: 'ரூ. 50M க்கு உட்பட்ட வர்த்தக வழக்குகள் தானாகவே மாவட்ட அல்லது சிறு கோரிக்கை நீதிமன்றத்திற்கு அனுப்பப்படும்.',
           linkedCitation: 'Act No. 10 of 1996 (Gazette)',
-          sourceUrl: 'http://documents.gov.lk/',
-        },
-        {
-          slug: 'hc-bail-exceptional-circumstances-audit',
-          kind: 'trending',
-          publishedDate: '2026-10-29',
-          titleEn: 'High Court Bail Jurisprudence: Framing "Exceptional Circumstances" in Statutory Offences',
-          titleSi: 'මහාධිකරණ ඇප නීතිය: විශේෂ පනත් යටතේ "සුවිශේෂී හේතු" ඉදිරිපත් කිරීම',
-          titleTa: 'மேல் நீதிமன்றப் பிணை: சிறப்புச் சட்டங்களில் "விதிவிலக்கான சூழ்நிலைகள்" அமைத்தல்',
-          summaryEn:
-            'Where Magistrate jurisdiction is ousted (PO&DDO, Firearms, Public Property Act > Rs. 25,000), High Court bail petitions require cumulative exceptional factors: acute life-threatening medical needs, 12–18+ months unindicted incarceration delay, and manifest B-Report contradictions.',
-          summarySi:
-            'මහේස්ත්‍රාත් ඇප බලය අහිමි විශේෂ වැරදිවලදී බරපතල රෝගී තත්ත්ව, මාස 12–18 ඉක්මවූ ප්‍රමාදයන් සහ B-වාර්තා පරස්පරතා සාමූහිකව පෙන්විය යුතුය.',
-          summaryTa:
-            'நீதவான் பிணை அதிகாரமற்ற சிறப்புக் குற்றங்களில் கடுமையான மருத்துவ நிலை, 12–18 மாதத் தாமதம் மற்றும் B-அறிக்கை முரண்பாடுகளைக் காட்ட வேண்டும்.',
-          impactEn: 'Phase 3 Section B Bail Motion Builder structures cumulative exceptional factors checklists automatically.',
-          impactSi: '3 අදියරේ B කොටස මගින් සුවිශේෂී හේතු ඇප පෙත්සම් සඳහා පූර්ණ පරීක්ෂණ ලැයිස්තුව සපයයි.',
-          impactTa: 'கட்டம் 3 பிரிவு B பிணை மனு உருவாக்கி விதிவிலக்கான காரணிகளுக்கான சரிபார்ப்புப் பட்டியலை வழங்குகிறது.',
-          linkedCitation: 'Bail Act No. 30 of 1996',
           sourceUrl: 'https://www.lawnet.gov.lk/',
         },
         {
           slug: 'cpc-461-one-month-state-notice-trap',
           kind: 'news',
-          publishedDate: '2026-10-14',
-          titleEn: 'Procedural Trap Alert: Filing on Day 29 Under CPC Section 461 Remains Fatal',
-          titleSi: 'කාර්ය පටිපාටික අනතුරු ඇඟවීම: CPC 461 වගන්තියේ 29 වන දින නඩු පැවරීම නිෂ්ප්‍රභ වීමට හේතුවේ',
-          titleTa: 'நடைமுறை எச்சரிக்கை: CPC பிரிவு 461 கீழ் 29ஆம் நாளில் வழக்குத் தாக்கல் செய்வது நிராகரிக்கப்படும்',
+          publishedDate: '2026-11-08',
+          titleEn: 'Parliament Amendment & SC Bench Review: Strict CPC Section 461 Notice Rule Against Public Officers',
+          titleSi: 'පාර්ලිමේන්තු සංශෝධන සහ ශ්‍රේෂ්ඨාධිකරණ සමාලෝචනය: රාජ්‍ය නිලධාරීන්ට එරෙහි CPC 461 නොතීසි නීතිය',
+          titleTa: 'பாராளுமன்ற திருத்தம் & உச்ச நீதிமன்ற மீளாய்வு: அரசு அதிகாரிகளுக்கு எதிரான CPC பிரிவு 461 விதி',
           summaryEn:
-            'Filing a plaint against the Attorney General or a Public Officer even one day prior to completing one full calendar month after receipt of the Section 461 Notice leads to fatal dismissal regardless of substantive merits.',
+            'Following appellate bench scrutiny alongside Gazette procedural updates, filing a civil Plaint against the Attorney General or a Public Officer even one day prior to completing one full calendar month after Section 461 notice receipt results in mandatory dismissal.',
           summarySi:
-            '461 වගන්තියේ නොතීසිය ලැබී සම්පූර්ණ කැලැන්ඩර මාසයක් ගතවීමට එක් දිනක් හෝ පෙර නඩු පැවරීම නඩුව ප්‍රතික්ෂේප වීමට හේතුවේ.',
+            'නීතිපතිවරයාට හෝ රාජ්‍ය නිලධාරියෙකුට එරෙහිව CPC 461 වගන්තියේ නොතීසිය ලැබී සම්පූර්ණ කැලැන්ඩර මාසයක් ගතවීමට පෙර නඩු පැවරීම නඩුව ප්‍රතික්ෂේප වීමට හේතුවන බව නැවත අවධාරණය කෙරිණි.',
           summaryTa:
-            'பிரிவு 461 அறிவிப்பு கிடைத்து ஒரு முழு மாதம் முடியும் முன் ஒரு நாள் முன்னதாகத் தாக்கல் செய்தாலும் வழக்கு நிராகரிக்கப்படும்.',
-          impactEn: 'Digital Secretary Section 461 Calculator automatically enforces full-calendar-month + 1 clear day clearance.',
-          impactSi: 'Digital Secretary 461 ගණකය ස්වයංක්‍රීයව සම්පූර්ණ මාසය + එක් දිනක් ගණනය කරයි.',
-          impactTa: 'டிஜிட்டல் செயலாளர் பிரிவு 461 கணிப்பான் ஒரு முழு மாதம் + 1 நாளை தானாகக் கணக்கிடுகிறது.',
+            'சட்டமா அதிபர் அல்லது அரசு அதிகாரிக்கு எதிராக CPC பிரிவு 461 அறிவிப்பு கிடைத்து ஒரு முழு மாதம் முடியும் முன் வழக்குத் தாக்கல் செய்வது கட்டாயமாக நிராகரிக்கப்படும்.',
+          impactEn: 'Practice Desk Calculator enforces 1 full calendar month + 1 clear day clearance automatically.',
+          impactSi: 'Practice Desk ගණකය ස්වයංක්‍රීයව සම්පූර්ණ කැලැන්ඩර මාසය + එක් දිනක් ගණනය කරයි.',
+          impactTa: 'Practice Desk கணிப்பான் ஒரு முழு மாதம் + 1 நாளை தானாகக் கணக்கிடுகிறது.',
           linkedCitation: 'CPC Section 461',
+          sourceUrl: 'https://www.parliament.lk/',
+        },
+        {
+          slug: 'hc-bail-exceptional-circumstances-audit',
+          kind: 'trending',
+          publishedDate: '2026-12-10',
+          titleEn: 'High Court Bail Orders & Arrest Scrutiny: "Exceptional Circumstances" Under Special Statutes',
+          titleSi: 'මහාධිකරණ ඇප නියෝග සහ අත්අඩංගුවට ගැනීම්: විශේෂ පනත් යටතේ "සුවිශේෂී හේතු"',
+          titleTa: 'மேல் நீதிமன்றப் பிணை உத்தரவுகள் & கைதுகள்: சிறப்புச் சட்டங்களில் "விதிவிலக்கான சூழ்நிலைகள்"',
+          summaryEn:
+            'Ongoing High Court bail applications involving arrests under the Public Property Act (> LKR 25,000), PO&DDO, and Firearms Ordinance highlight heightened judicial scrutiny over B-Report contradictions, prolonged pre-indictment remand exceeding 12 months, and urgent medical grounds.',
+          summarySi:
+            'පොදු දේපළ පනත, විෂ සහ මත්ද්‍රව්‍ය ආඥා පනත යටතේ සිදු කළ අත්අඩංගුවට ගැනීම්වලදී B-වාර්තා පරස්පරතා, මාස 12 ඉක්මවූ රඳවා තැබීම් සහ වෛද්‍ය හේතු ඇප ප්‍රදානය සඳහා තීරණාත්මක වී ඇත.',
+          summaryTa:
+            'பொதுச் சொத்து சட்டம், PO&DDO ஆகியவற்றின் கீழான கைதுகளில் B-அறிக்கை முரண்பாடுகள், 12 மாதங்களுக்கு மேலான விளக்கமறியல் மற்றும் மருத்துவ காரணிகள் பிணை வழங்குவதில் முக்கியமாகப் பார்க்கப்படுகின்றன.',
+          impactEn: 'Bail Motion Builder and Arrest & Detention guide track cumulative exceptional factors and Art. 13(1) safeguards.',
+          impactSi: 'ඇප පෙත්සම් සැකසුම සහ අත්අඩංගුවට ගැනීම් මාර්ගෝපදේශය සුවිශේෂී හේතු සහ 13(1) ව්‍යවස්ථා ආරක්ෂණ පෙන්වා දෙයි.',
+          impactTa: 'பிணை மனு உருவாக்கி மற்றும் கைது வழிகாட்டி பிரிவு 13(1) பாதுகாப்புகளையும் விதிவிலக்கான காரணிகளையும் கண்காணிக்கிறது.',
+          linkedCitation: 'Bail Act No. 30 of 1996',
           sourceUrl: 'https://www.lawnet.gov.lk/',
         },
         {
-          slug: 'global-ai-evidence-standards-2026',
+          slug: 'online-financial-fraud-cid-investigations-2026',
           kind: 'trending',
-          publishedDate: '2026-12-01',
-          titleEn: 'Worldwide Judicial Standard: Digital Authentication & Cross-Border E-Evidence Protocols',
-          titleSi: 'ලෝක නීති ප්‍රවණතා: ඩිජිටල් සාක්ෂි සත්‍යාපනය සහ ජාත්‍යන්තර ඉලෙක්ට්‍රොනික සාක්ෂි රීති',
-          titleTa: 'உலகளாவிய நீதித்துறைப் போக்கு: டிஜிட்டல் சான்று அங்கீகாரம் & எல்லை தாண்டிய மின்-சான்று விதிகள்',
+          publishedDate: '2026-12-09',
+          titleEn: 'Ongoing Police, CID & Financial Crimes Investigations: Digital Escrow Freezing & Suspect Remands',
+          titleSi: 'පවතින CID සහ මූල්‍ය අපරාධ විමර්ශන: ඩිජිටල් මුදල් වංචා ගිණුම් අත්හිටුවීම සහ සැකකරුවන් රිමාන්ඩ් කිරීම',
+          titleTa: 'நடந்து வரும் CID & நிதி குற்ற விசாரணைகள்: டிஜிட்டல் மோசடி கணக்கு முடக்கம் & சந்தேகநபர் விளக்கமறியல்',
           summaryEn:
-            'Commonwealth and UNCITRAL working groups updated 2026 model authentication rules for electronic affidavits, cloud records, and verified audit logs - aligning with Sri Lanka\'s Evidence (Special Provisions) Act No. 14 of 1995.',
+            'Sri Lanka Police Cyber Crime Division and CID financial units actively execute Magistrate freezing orders on mule bank accounts alongside FinTech OTP phishing arrests under Computer Crimes Act No. 24 of 2007 and Payment Devices Frauds Act No. 30 of 2006.',
           summarySi:
-            'පොදුරාජ්‍ය මණ්ඩලීය සහ UNCITRAL කණ්ඩායම් විසින් ඉලෙක්ට්‍රොනික දිවුරුම් ප්‍රකාශ සහ ඩිජිටල් ලේඛන සඳහා නව ගෝලීය සත්‍යාපන රීති ප්‍රකාශයට පත් කර ඇත.',
+            '2007 අංක 24 දරන පරිගණක අපරාධ පනත යටතේ මාර්ගගත බැංකු වංචා විමර්ශනවලදී මහේස්ත්‍රාත් නියෝග මත ගිණුම් අත්හිටුවීම් සහ සැකකරුවන් අත්අඩංගුවට ගැනීම් වේගවත් කර ඇත.',
           summaryTa:
-            'காமன்வெல்த் மற்றும் UNCITRAL குழுக்கள் மின்னணு சத்தியக்கடதாசிகள் மற்றும் டிஜிட்டல் பதிவுகளுக்கான 2026 உலகளாவிய அங்கீகார விதிகளை வெளியிட்டுள்ளன.',
-          impactEn: 'Worldwide comparative reference included inside the Neethi Legal Study Desk (Foreign & Sri Lankan Law).',
-          impactSi: 'ශ්‍රී ලාංකික හා විදේශීය නීති අධ්‍යයන මැදිරිය සඳහා ගෝලීය සංසන්දනාත්මක මූලාශ්‍රයක් ලෙස එක් කර ඇත.',
-          impactTa: 'இலங்கை மற்றும் வெளிநாட்டுச் சட்டக் கல்விப் பிரிவில் உலகளாவிய ஒப்பீட்டு ஆதாரமாகச் சேர்க்கப்பட்டுள்ளது.',
-          linkedCitation: 'UNCITRAL / Evidence Act 1995',
-          sourceUrl: 'https://uncitral.un.org/',
+            '2007 ஆம் இலக்க 24 கணினி குற்றச் சட்டத்தின் கீழ் இணைய நிதி மோசடி விசாரணைகளில் நீதவான் உத்தரவின் பேரில் வங்கிக் கணக்கு முடக்கம் மற்றும் கைதுகள் தீவிரப்படுத்தப்பட்டுள்ளன.',
+          impactEn: 'Banking Desk & Public Cyber Offences intake prioritize 24-hour bank fraud dispute logs + Police CID B-Report filing.',
+          impactSi: 'බැංකු මැදිරිය සහ මහජන සයිබර් පැමිණිලි පැය 24 බැංකු දැනුම්දීම් සහ CID වාර්තාකරණයට ප්‍රමුඛතාව දෙයි.',
+          impactTa: 'வங்கிப் பிரிவு மற்றும் பொது சைபர் முறைப்பாடுகள் 24 மணி நேர வங்கி அறிவிப்பு & CID புகார்களுக்கு முன்னுரிமை அளிக்கின்றன.',
+          linkedCitation: 'Computer Crimes Act No. 24 of 2007',
+          sourceUrl: 'https://www.police.lk/',
         },
         {
-          slug: 'sri-lanka-pdpa-authority-rollout-2026',
-          kind: 'news',
-          publishedDate: '2026-11-28',
-          titleEn: 'Sri Lanka Data Protection Authority Issues Citizen Consent & Erasure Compliance Guidelines',
-          titleSi: 'ශ්‍රී ලංකා දත්ත ආරක්ෂණ අධිකාරිය පුරවැසි අනුමැතිය සහ දත්ත මකාදැමීමේ මාර්ගෝපදේශ නිකුත් කරයි',
-          titleTa: 'இலங்கை தரவுப் பாதுகாப்பு அதிகாரசபை குடிமக்கள் சம்மதம் & தரவு அழிப்பு வழிகாட்டுதல்களை வெளியிட்டது',
+          slug: 'bribery-commission-enforcement-raids-2026',
+          kind: 'trending',
+          publishedDate: '2026-12-06',
+          titleEn: 'CIABOC & Magistrate Implementation: Ongoing Public Procurement Probes, Arrests & Conditional Bail',
+          titleSi: 'CIABOC සහ මහේස්ත්‍රාත් අධිකරණ ක්‍රියාත්මක කිරීම්: රාජ්‍ය ප්‍රසම්පාදන විමර්ශන, අත්අඩංගුවට ගැනීම් සහ කොන්දේසි සහිත ඇප',
+          titleTa: 'CIABOC & நீதவான் அமலாக்கம்: பொது கொள்முதல் விசாரணைகள், கைதுகள் & நிபந்தனைப் பிணை',
           summaryEn:
-            'Public-facing digital legal platforms operating in Sri Lanka must log explicit trilingual data consent and provide instant JSON export and full account erasure under PDPA Act No. 9 of 2022.',
+            'Under the Anti-Corruption Act No. 9 of 2023, active investigations into public tender irregularities have seen swift preventive arrests, travel bans imposed by Magistrate Courts, and strict surety bail conditions pending High Court indictments.',
           summarySi:
-            '2022 අංක 9 දරන PDPA පනත යටතේ භාෂා ත්‍රිත්ව අනුමැතිය, දත්ත බාගැනීම සහ සම්පූර්ණ ගිණුම් මකාදැමීම අනිවාර්ය කර ඇත.',
+            '2023 අංක 9 දරන දූෂණ විරෝධී පනත යටතේ පවතින රාජ්‍ය ටෙන්ඩර් විමර්ශනවලදී අත්අඩංගුවට ගැනීම්, විදේශ ගමන් තහනම් සහ දැඩි ඇප කොන්දේසි ක්‍රියාත්මක කෙරේ.',
           summaryTa:
-            '2022 இன் 9 ஆம் இலக்க PDPA சட்டத்தின் கீழ் மும்மொழி சம்மதம், தரவு ஏற்றுமதி மற்றும் கணக்கு அழிப்பு வசதிகள் கட்டாயமாக்கப்பட்டுள்ளன.',
-          impactEn: 'Fully active in Neethi Public Tier Registration Gate & Privacy Settings Menu.',
-          impactSi: 'Neethi මහජන පිවිසුම සහ පෞද්ගලිකත්ව සැකසුම් තුළ සම්පූර්ණයෙන්ම ක්‍රියාත්මක වේ.',
-          impactTa: 'Neethi பொதுப் பிரிவு பதிவு மற்றும் தனியுரிமை அமைப்புகளில் முழுமையாகச் செயல்படுத்தப்பட்டுள்ளது.',
-          linkedCitation: 'PDPA Act No. 9 of 2022',
-          sourceUrl: 'https://www.dpa.gov.lk/',
+            '2023 ஆம் இலக்க 9 ஊழல் எதிர்ப்புச் சட்டத்தின் கீழ் நடக்கும் விசாரணைகளில் கைதுகள், பயணத் தடைகள் மற்றும் கடுமையான பிணை நிபந்தனைகள் விதிக்கப்படுகின்றன.',
+          impactEn: 'Practitioners tracking criminal/FR briefs receive structured timeline compliance checklists for pre-trial bail hearings.',
+          impactSi: 'අපරාධ සහ මූලික අයිතිවාසිකම් නඩු මෙහෙයවන නීතිඥවරුන්ට ඇප විභාග කාලසටහන් පරීක්ෂාව ලබා දේ.',
+          impactTa: 'குற்றவியல் & அடிப்படை உரிமை வழக்குகளைக் கையாளும் வழக்கறிஞர்களுக்கு பிணை விசாரணை சரிபார்ப்புப் பட்டியல் கிடைக்கிறது.',
+          linkedCitation: 'Anti-Corruption Act No. 9 of 2023',
+          sourceUrl: 'https://www.ciaboc.gov.lk/',
         },
       ])
-      .onConflictDoNothing();
-  } catch (error) {
-    console.error('Seed error:', error);
-    throw new Error('Failed to seed legal corpus.', { cause: error });
-  }
+      .onConflictDoUpdate({
+        target: legalNews.slug,
+        set: {
+          kind: sql`excluded.kind`,
+          publishedDate: sql`excluded.published_date`,
+          titleEn: sql`excluded.title_en`,
+          titleSi: sql`excluded.title_si`,
+          titleTa: sql`excluded.title_ta`,
+          summaryEn: sql`excluded.summary_en`,
+          summarySi: sql`excluded.summary_si`,
+          summaryTa: sql`excluded.summary_ta`,
+          impactEn: sql`excluded.impact_en`,
+          impactSi: sql`excluded.impact_si`,
+          impactTa: sql`excluded.impact_ta`,
+          linkedCitation: sql`excluded.linked_citation`,
+          sourceUrl: sql`excluded.source_url`,
+        },
+      });
 }
