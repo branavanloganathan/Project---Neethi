@@ -275,7 +275,10 @@ app.post('/api/auth/register', async (req, res) => {
     if (!contactAddress?.trim() || contactAddress.trim().length < 5) {
       return res.status(400).json({ error: 'Please provide a valid postal/contact address.' });
     }
-    const districtEntry = resolveDistrictCoords(permanentDistrict || 'Colombo') || resolveDistrictCoords('Colombo')!;
+    const districtEntry = resolveDistrictCoords(permanentDistrict);
+    if (!districtEntry) {
+      return res.status(400).json({ error: 'Please choose your Permanent Administrative District.' });
+    }
     if (!password || password.length < 8) {
       return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
     }

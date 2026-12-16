@@ -46,7 +46,7 @@ export const WelcomeAndAuthGate: React.FC<WelcomeAndAuthGateProps> = ({ onEntere
   const [email, setEmail] = useState('');
   const [contactPhone, setContactPhone] = useState('');
   const [contactAddress, setContactAddress] = useState('');
-  const [permanentDistrict, setPermanentDistrict] = useState('Colombo');
+  const [permanentDistrict, setPermanentDistrict] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -103,6 +103,10 @@ export const WelcomeAndAuthGate: React.FC<WelcomeAndAuthGateProps> = ({ onEntere
     }
     if (contactAddress.trim().length < 5) {
       setGateError('Please enter your Contact / Postal Address (at least 5 characters).');
+      return;
+    }
+    if (!permanentDistrict.trim()) {
+      setGateError('Please choose your Permanent Administrative District.');
       return;
     }
     if (password.length < 8 || !/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
@@ -171,6 +175,10 @@ export const WelcomeAndAuthGate: React.FC<WelcomeAndAuthGateProps> = ({ onEntere
     }
     if (contactAddress.trim().length < 5) {
       setGateError('Please enter your Contact Address.');
+      return;
+    }
+    if (!permanentDistrict.trim()) {
+      setGateError('Please choose your Permanent Administrative District.');
       return;
     }
     if (!consentChecked) {
@@ -324,6 +332,9 @@ export const WelcomeAndAuthGate: React.FC<WelcomeAndAuthGateProps> = ({ onEntere
                   onChange={(e) => setPermanentDistrict(e.target.value)}
                   className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm"
                 >
+                  <option value="" disabled>
+                    {t.chooseDistrictOption}
+                  </option>
                   {SRI_LANKA_DISTRICTS.map((d) => (
                     <option key={d.nameEn} value={d.nameEn}>
                       {lang === 'si' ? `${d.nameSi} (${d.nameEn})` : lang === 'ta' ? `${d.nameTa} (${d.nameEn})` : `${d.nameEn} - ${d.province} Province`}
@@ -479,6 +490,9 @@ export const WelcomeAndAuthGate: React.FC<WelcomeAndAuthGateProps> = ({ onEntere
                       onChange={(e) => setPermanentDistrict(e.target.value)}
                       className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm outline-none focus:border-zinc-950 dark:focus:border-white"
                     >
+                      <option value="" disabled>
+                        {t.chooseDistrictOption}
+                      </option>
                       {SRI_LANKA_DISTRICTS.map((d) => (
                         <option key={d.nameEn} value={d.nameEn}>
                           {lang === 'si' ? `${d.nameSi} (${d.nameEn})` : lang === 'ta' ? `${d.nameTa} (${d.nameEn})` : `${d.nameEn} - ${d.province}`}

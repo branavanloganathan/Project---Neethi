@@ -115,7 +115,7 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
   const [lastName, setLastName] = useState('');
   const [contactPhone, setContactPhone] = useState('');
   const [contactAddress, setContactAddress] = useState('');
-  const [permanentDistrict, setPermanentDistrict] = useState('Colombo');
+  const [permanentDistrict, setPermanentDistrict] = useState('');
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
   const [confirmErase, setConfirmErase] = useState(false);
   const [confirmDeleteMatterId, setConfirmDeleteMatterId] = useState<number | null>(null);
@@ -134,7 +134,7 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
       setLastName(profile.lastName || '');
       setContactPhone(profile.contactPhone || '');
       setContactAddress(profile.contactAddress || '');
-      setPermanentDistrict(profile.permanentDistrict || 'Colombo');
+      setPermanentDistrict(profile.permanentDistrict || '');
     }
   }, [profile]);
 
@@ -465,10 +465,14 @@ export const AppMenuDrawer: React.FC<AppMenuDrawerProps> = ({
                   <div>
                     <label className="block text-xs font-semibold mb-1">{t.districtLabel}</label>
                     <select
+                      required
                       value={permanentDistrict}
                       onChange={(e) => setPermanentDistrict(e.target.value)}
                       className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs"
                     >
+                      <option value="" disabled>
+                        {t.chooseDistrictOption}
+                      </option>
                       {SRI_LANKA_DISTRICTS.map((d) => (
                         <option key={d.nameEn} value={d.nameEn}>
                           {lang === 'si' ? `${d.nameSi} (${d.nameEn})` : lang === 'ta' ? `${d.nameTa} (${d.nameEn})` : `${d.nameEn} - ${d.province} Province`}
