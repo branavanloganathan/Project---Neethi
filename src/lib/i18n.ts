@@ -25,7 +25,7 @@ export const UI_TEXT: Record<Lang, Record<string, string>> = {
     addressLabel: 'Contact / Postal Address',
     districtLabel: 'Permanent Administrative District',
     chooseDistrictOption: 'Choose Your District',
-    passwordLabel: 'Password (min. 8 chars, letters & numbers)',
+    passwordLabel: 'Password',
     confirmPasswordLabel: 'Confirm Password',
     displayNameLabel: 'Full Name (Used on Official Forms)',
     pdpaConsentLabel:
@@ -144,7 +144,7 @@ export const UI_TEXT: Record<Lang, Record<string, string>> = {
     addressLabel: 'ලිපිනය',
     districtLabel: 'ස්ථිර පරිපාලන දිස්ත්‍රික්කය',
     chooseDistrictOption: 'ඔබේ දිස්ත්‍රික්කය තෝරන්න',
-    passwordLabel: 'මුරපදය (අවම අක්ෂර 8, අකුරු සහ ඉලක්කම්)',
+    passwordLabel: 'මුරපදය',
     confirmPasswordLabel: 'මුරපදය තහවුරු කරන්න',
     displayNameLabel: 'සම්පූර්ණ නම (ලේඛන සඳහා)',
     pdpaConsentLabel:
@@ -259,7 +259,7 @@ export const UI_TEXT: Record<Lang, Record<string, string>> = {
     addressLabel: 'தொடர்பு முகவரி',
     districtLabel: 'நிரந்தர நிர்வாக மாவட்டம்',
     chooseDistrictOption: 'உங்கள் மாவட்டத்தைத் தேர்ந்தெடுக்கவும்',
-    passwordLabel: 'கடவுச்சொல் (குறைந்தது 8 எழுத்துக்கள் & எண்கள்)',
+    passwordLabel: 'கடவுச்சொல்',
     confirmPasswordLabel: 'கடவுச்சொல்லை உறுதிப்படுத்தவும்',
     displayNameLabel: 'முழுப் பெயர் (படிவங்களுக்கு)',
     pdpaConsentLabel:
