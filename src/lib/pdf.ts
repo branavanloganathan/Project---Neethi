@@ -1,4 +1,5 @@
 import { jsPDF } from 'jspdf';
+import { parseStructuredDocumentBlocks } from './document-formatter';
 
 export interface PdfSection {
   heading: string;
@@ -196,29 +197,189 @@ async function buildTrilingualPdfCanvases(params: {
 
   for (const section of params.sections) {
     if (section.heading) {
-      ensureSpace(64);
+      ensureSpace(72);
       current.ctx.fillStyle = '#09090B';
-      current.ctx.font = `700 21px ${DISPLAY_FONT}`;
+      current.ctx.font = `700 22px ${DISPLAY_FONT}`;
       const headLines = wrapParagraph(current.ctx, section.heading, CONTENT_W, preserve);
       for (const hLine of headLines) {
-        ensureSpace(32);
+        ensureSpace(34);
         current.ctx.fillText(hLine, MARGIN_X, current.y);
         current.y += 30;
       }
-      current.y += 8;
+      current.ctx.strokeStyle = '#E4E4E7';
+      current.ctx.lineWidth = 1;
+      current.ctx.beginPath();
+      current.ctx.moveTo(MARGIN_X, current.y - 16);
+      current.ctx.lineTo(PAGE_W - MARGIN_X, current.y - 16);
+      current.ctx.stroke();
+      current.y += 10;
     }
 
-    current.ctx.fillStyle = '#18181B';
-    current.ctx.font = `400 19px ${BODY_FONT}`;
-    const bodyLines = wrapParagraph(current.ctx, section.body, CONTENT_W, preserve);
-    for (const line of bodyLines) {
-      ensureSpace(30);
-      if (line) {
-        current.ctx.fillText(line, MARGIN_X, current.y);
+    const cleanedBody = cleanOfficialText(section.body, { preserveAppOrRef: preserve });
+    const blocks = parseStructuredDocumentBlocks(cleanedBody);
+
+    for (const block of blocks) {
+      if (block.type === 'court_caption') {
+        ensureSpace(block.lines.length * 30 + 24);
+        current.ctx.fillStyle = '#09090B';
+        current.ctx.font = `700 20px ${DISPLAY_FONT}`;
+        for (const cLine of block.lines) {
+          const wrapped = wrapParagraph(current.ctx, cLine, CONTENT_W, preserve);
+          for (const wLine of wrapped) {
+            ensureSpace(30);
+            const lw = current.ctx.measureText(wLine).width;
+            const drawX = lw < CONTENT_W * 0.85 ? MARGIN_X + (CONTENT_W - lw) / 2 : MARGIN_X;
+            current.ctx.fillText(wLine, drawX, current.y);
+            current.y += 30;
+          }
+        }
+        current.ctx.strokeStyle = '#D4D4D8';
+        current.ctx.lineWidth = 1;
+        current.ctx.beginPath();
+        current.ctx.moveTo(MARGIN_X, current.y - 10);
+        current.ctx.lineTo(PAGE_W - MARGIN_X, current.y - 10);
+        current.ctx.stroke();
+        current.y += 16;
+        continue;
       }
-      current.y += 28;
+
+      if (block.type === 'meta_group') {
+        const labelColW = 210;
+        const valX = MARGIN_X + labelColW + 18;
+        const valW = CONTENT_W - labelColW - 34;
+
+        // Pre-wrap rows so we can draw a clean subtle box if it fits on the current page
+        current.ctx.font = `400 18px ${BODY_FONT}`;
+        const measuredRows = block.rows.map((r) => {
+          const vLines = wrapParagraph(current.ctx, r.value, valW, preserve);
+          return { label: r.label, vLines: vLines.length ? vLines : [''] };
+        });
+        const totalLines = measuredRows.reduce((sum, r) => sum + r.vLines.length, 0);
+        const boxH = totalLines * 27 + 20;
+        ensureSpace(Math.min(boxH + 16, 420));
+
+        const boxTop = current.y - 20;
+        if (current.y + boxH <= PAGE_H - MARGIN_BOTTOM) {
+          current.ctx.fillStyle = '#F4F4F5';
+          current.ctx.fillRect(MARGIN_X, boxTop, CONTENT_W, boxH);
+          current.ctx.strokeStyle = '#E4E4E7';
+          current.ctx.lineWidth = 1;
+          current.ctx.strokeRect(MARGIN_X, boxTop, CONTENT_W, boxH);
+        }
+
+        current.y += 4;
+        for (const r of measuredRows) {
+          ensureSpace(r.vLines.length * 27 + 8);
+          current.ctx.fillStyle = '#18181B';
+          current.ctx.font = `700 17px ${DISPLAY_FONT}`;
+          if (r.label) {
+            current.ctx.fillText(`${r.label}:`, MARGIN_X + 14, current.y);
+          }
+          current.ctx.font = `400 18px ${BODY_FONT}`;
+          for (const vl of r.vLines) {
+            current.ctx.fillText(vl, valX, current.y);
+            current.y += 27;
+          }
+        }
+        current.y += 16;
+        continue;
+      }
+
+      if (block.type === 'heading') {
+        const fontSize = block.level === 1 ? 20 : 19;
+        current.y += block.level === 1 ? 8 : 4;
+        ensureSpace(78);
+        current.ctx.fillStyle = '#09090B';
+        current.ctx.font = `700 ${fontSize}px ${DISPLAY_FONT}`;
+        const hLines = wrapParagraph(current.ctx, block.text, CONTENT_W, preserve);
+        for (const hLine of hLines) {
+          ensureSpace(32);
+          current.ctx.fillText(hLine, MARGIN_X, current.y);
+          current.y += 29;
+        }
+        if (block.level === 1) {
+          current.ctx.strokeStyle = '#D4D4D8';
+          current.ctx.lineWidth = 1;
+          current.ctx.beginPath();
+          current.ctx.moveTo(MARGIN_X, current.y - 16);
+          current.ctx.lineTo(PAGE_W - MARGIN_X, current.y - 16);
+          current.ctx.stroke();
+        }
+        current.y += 8;
+        continue;
+      }
+
+      if (block.type === 'numbered_item') {
+        const indent = 48;
+        current.ctx.font = `400 19px ${BODY_FONT}`;
+        const itemLines = wrapParagraph(current.ctx, block.text, CONTENT_W - indent, preserve);
+        ensureSpace(Math.min(itemLines.length * 29 + 12, 90));
+        current.ctx.fillStyle = '#09090B';
+        current.ctx.font = `700 18px ${DISPLAY_FONT}`;
+        current.ctx.fillText(block.marker, MARGIN_X + 4, current.y);
+
+        current.ctx.fillStyle = '#18181B';
+        current.ctx.font = `400 19px ${BODY_FONT}`;
+        itemLines.forEach((line, idx) => {
+          if (idx > 0) ensureSpace(30);
+          current.ctx.fillText(line, MARGIN_X + indent, current.y);
+          current.y += 29;
+        });
+        current.y += 12;
+        continue;
+      }
+
+      if (block.type === 'bullet_item') {
+        const indent = 36;
+        current.ctx.font = `400 19px ${BODY_FONT}`;
+        const bLines = wrapParagraph(current.ctx, block.text, CONTENT_W - indent, preserve);
+        ensureSpace(Math.min(bLines.length * 28 + 10, 80));
+        current.ctx.fillStyle = '#18181B';
+        current.ctx.beginPath();
+        current.ctx.arc(MARGIN_X + 16, current.y - 6, 3.5, 0, Math.PI * 2);
+        current.ctx.fill();
+
+        bLines.forEach((line, idx) => {
+          if (idx > 0) ensureSpace(29);
+          current.ctx.fillText(line, MARGIN_X + indent, current.y);
+          current.y += 28;
+        });
+        current.y += 10;
+        continue;
+      }
+
+      if (block.type === 'signature') {
+        current.y += 12;
+        ensureSpace(block.lines.length * 28 + 24);
+        current.ctx.fillStyle = '#18181B';
+        current.ctx.font = `500 18px ${BODY_FONT}`;
+        for (const sLine of block.lines) {
+          const wrapped = wrapParagraph(current.ctx, sLine, CONTENT_W, preserve);
+          for (const wLine of wrapped) {
+            ensureSpace(28);
+            current.ctx.fillText(wLine, MARGIN_X, current.y);
+            current.y += 27;
+          }
+        }
+        current.y += 14;
+        continue;
+      }
+
+      // Regular narrative paragraph
+      current.ctx.fillStyle = '#18181B';
+      current.ctx.font = `400 19px ${BODY_FONT}`;
+      const pLines = wrapParagraph(current.ctx, block.text, CONTENT_W, preserve);
+      for (const pLine of pLines) {
+        ensureSpace(30);
+        if (pLine) {
+          current.ctx.fillText(pLine, MARGIN_X, current.y);
+        }
+        current.y += 29;
+      }
+      current.y += 14;
     }
-    current.y += 24;
+
+    current.y += 16;
   }
 
   pages.push(current.canvas);
@@ -276,14 +437,16 @@ export async function renderOfficialDocumentPdfPreviewImages(params: {
   heading: string;
   subHeading: string;
   content: string;
+  footerNote?: string;
+  preserveAppOrRef?: boolean;
 }): Promise<{ pageImages: string[]; fileName: string; pageCount: number }> {
   const { pages, finalName, pageCount } = await buildTrilingualPdfCanvases({
     fileName: params.fileName,
     title: params.heading,
     subtitle: params.subHeading,
     dateLine: `Date: ${getLiveFormattedStamp()}`,
-    footerRef: params.subHeading,
-    preserveAppOrRef: false,
+    footerRef: params.footerNote || params.subHeading,
+    preserveAppOrRef: Boolean(params.preserveAppOrRef),
     sections: [
       {
         heading: '',
@@ -304,14 +467,16 @@ export async function generateOfficialDocumentPdfBlobUrl(params: {
   heading: string;
   subHeading: string;
   content: string;
+  footerNote?: string;
+  preserveAppOrRef?: boolean;
 }): Promise<{ blobUrl: string; fileName: string; pageCount: number }> {
   const { pdf, finalName, pageCount } = await buildTrilingualPdf({
     fileName: params.fileName,
     title: params.heading,
     subtitle: params.subHeading,
     dateLine: `Date: ${getLiveFormattedStamp()}`,
-    footerRef: params.subHeading,
-    preserveAppOrRef: false,
+    footerRef: params.footerNote || params.subHeading,
+    preserveAppOrRef: Boolean(params.preserveAppOrRef),
     sections: [
       {
         heading: '',
@@ -582,6 +747,7 @@ export async function downloadOfficialDocumentPdf(params: {
   subHeading: string;
   content: string;
   refCode?: string;
+  footerNote?: string;
   preserveAppOrRef?: boolean;
 }) {
   await downloadTrilingualPdf({
@@ -589,7 +755,9 @@ export async function downloadOfficialDocumentPdf(params: {
     title: params.heading,
     subtitle: params.subHeading,
     dateLine: `Date: ${getLiveFormattedStamp()}`,
-    footerRef: params.preserveAppOrRef ? params.refCode || params.subHeading : params.subHeading,
+    footerRef:
+      params.footerNote ||
+      (params.preserveAppOrRef ? params.refCode || params.subHeading : params.subHeading),
     preserveAppOrRef: Boolean(params.preserveAppOrRef),
     sections: [
       {

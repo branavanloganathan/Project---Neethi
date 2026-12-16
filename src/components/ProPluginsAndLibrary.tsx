@@ -13,6 +13,7 @@ import {
 import { useApp } from '../contexts/AppContext';
 import type { Lang } from '../lib/i18n';
 import { downloadOfficialDocumentPdf } from '../lib/pdf';
+import { StructuredDocumentView } from './common/StructuredDocumentView';
 
 export type ProPluginTab =
   | 'rag-reader'
@@ -618,9 +619,11 @@ export const ProPluginsAndLibrary: React.FC<{ activeTab: ProPluginTab }> = ({ ac
                 </button>
               )}
             </div>
-            <pre className="max-h-[460px] overflow-y-auto whitespace-pre-wrap rounded-xl bg-zinc-50 dark:bg-zinc-950 p-4 font-sans text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
-              {genOutput || 'Complete the form and click Generate Legal Document to produce a structured draft in English, Sinhala, or Tamil.'}
-            </pre>
+            <StructuredDocumentView
+              text={genOutput}
+              emptyPlaceholder="Complete the form and click Generate Legal Document to produce a structured draft in English, Sinhala, or Tamil."
+              className="max-h-[460px] overflow-y-auto"
+            />
           </div>
         </div>
       </div>
@@ -718,9 +721,11 @@ export const ProPluginsAndLibrary: React.FC<{ activeTab: ProPluginTab }> = ({ ac
               )}
             </div>
             <div>
-              <pre className="mt-1 min-h-[140px] whitespace-pre-wrap rounded-xl bg-zinc-50 dark:bg-zinc-950 p-3 font-sans text-xs text-zinc-800 dark:text-zinc-200">
-                {transOutput?.formalTranslation || 'Formal court-style translation will appear here.'}
-              </pre>
+              <StructuredDocumentView
+                text={transOutput?.formalTranslation || ''}
+                emptyPlaceholder="Formal court-style translation will appear here."
+                className="mt-1 min-h-[140px] max-h-[340px] overflow-y-auto"
+              />
             </div>
             <div>
               <h3 className="text-xs font-semibold text-zinc-950 dark:text-white">

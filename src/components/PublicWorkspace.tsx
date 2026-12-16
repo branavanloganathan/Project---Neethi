@@ -54,6 +54,7 @@ import {
   type LiveGpsResolution,
 } from '../lib/pricing-and-districts';
 import { NearbyAttorneyFinder, type StructuredCaseBriefData } from './NearbyAttorneyFinder';
+import { StructuredDocumentView } from './common/StructuredDocumentView';
 
 export interface DistrictOfficeItem {
   id: string;
@@ -3344,9 +3345,10 @@ export const PublicWorkspace: React.FC<PublicWorkspaceProps> = ({
                         <span>Date: {liveClock.fullStamp.slice(0, 16)}</span>
                       </div>
                       <h4 className="text-lg font-bold font-sans">{cleanOfficialText(previewDoc.title)}</h4>
-                      <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-zinc-900">
-                        {cleanOfficialText(previewDoc.content)}
-                      </pre>
+                      <StructuredDocumentView
+                        text={cleanOfficialText(previewDoc.content)}
+                        className="border-0 bg-transparent p-0 text-sm text-zinc-900"
+                      />
                     </div>
                   )}
                 </div>

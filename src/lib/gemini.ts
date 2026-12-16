@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { GenerateContentParameters, GenerateContentResponse, GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { normalizeStructuredLegalDocument } from './document-formatter.ts';
 
 export const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -32,7 +33,8 @@ const STRICT_STYLE_RULES = `
 FORMATTING & COMPLIANCE RULES:
 - NEVER use the em-dash character "—" (U+2014). Always use a standard hyphen "-" instead.
 - Do NOT mention any software, app name ("Neethi"), platform, or AI attribution inside generated legal drafts, letters, pleadings, translations, or emails intended for lawyers, authorities, or NGOs.
-- Follow authentic Sri Lankan official, court, or authority correspondence structure (formal Header/Caption or Recipient Block, Reference & Date line, Subject/In Re line, numbered factual paragraphs, statutory grounds, clear relief/prayers, Schedule of Documents/Annexures, and Signature/Date/NIC block).`;
+- Follow authentic Sri Lankan official, court, or authority correspondence structure (formal Header/Caption, To/From/Date/Ref/Subject block, numbered factual sections, separate numbered factual paragraphs, statutory grounds, clear relief/prayers, Schedule of Documents/Annexures, and Signature/Date/NIC block).
+- STRUCTURE & PARAGRAPHING (CRITICAL): Separate EVERY structural section, heading, metadata block, numbered paragraph (1., 2., 3.), bullet point, and signature block with blank lines (double newline). NEVER collapse multiple paragraphs or sections into a single unbroken block of text. Do NOT emit Markdown asterisks (**), hashes (###), or code fences.`;
 
 function formatGeminiError(err: unknown): Error {
   const raw = err instanceof Error ? err.message : String(err);
@@ -455,7 +457,7 @@ Format strictly as an official submission ready to deliver to an Attorney-at-Law
       systemInstruction: `Draft strictly in ${targetLang}. Cite only the verified statutes provided. ${STRICT_STYLE_RULES}`,
     },
   });
-  return sanitizeAiText(response.text || '');
+  return normalizeStructuredLegalDocument(sanitizeAiText(response.text || ''));
 }
 
 export async function generatePublicDocumentPack(params: {
@@ -515,9 +517,14 @@ ${params.userFacts.claimAmountLkr ? `- Claim / Value (LKR): ${params.userFacts.c
 - Chronology of Events:\n${chronologyBlock}
 - Relief Sought: ${params.userFacts.reliefRequested}
 
-For each template, write a crisp, authentic official Sri Lankan submission with Recipient block, Date (${todayStr}), Subject line, numbered chronological factual paragraphs, Statutory Grounds, Prayers/Relief, Schedule of Annexures, and Signature/NIC/Date block.`,
+For each template, populate structured fields cleanly:
+- captionLines: formal header lines (e.g., BY REGISTERED POST / FORMAL SUBMISSION)
+- headerLines: To:, From:, Date: ${todayStr}, Subject:, Respondent:
+- sections: distinct numbered sections (1. STATEMENT OF FACTS, 2. STATUTORY GROUNDS, 3. RELIEF SOUGHT) where EACH section has an array of crisp, separate paragraphs (one factual or legal point per paragraph - never mash everything into one paragraph)
+- annexures: list of annexures
+- signatureLines: closing salutation, signature line, name, NIC No., Date`,
     config: {
-      systemInstruction: `Draft strictly in ${targetLang}. Cite only the verified statutes provided. Return JSON matching all requested template IDs. ${STRICT_STYLE_RULES}`,
+      systemInstruction: `Draft strictly in ${targetLang}. Cite only the verified statutes provided. Return structured JSON matching all requested template IDs. Each paragraph in sections[].paragraphs must be an individual concise paragraph, never a merged wall of text. ${STRICT_STYLE_RULES}`,
       thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
       responseMimeType: 'application/json',
       responseSchema: {
@@ -530,9 +537,23 @@ For each template, write a crisp, authentic official Sri Lankan submission with 
               properties: {
                 id: { type: Type.STRING },
                 title: { type: Type.STRING },
-                content: { type: Type.STRING },
+                captionLines: { type: Type.ARRAY, items: { type: Type.STRING } },
+                headerLines: { type: Type.ARRAY, items: { type: Type.STRING } },
+                sections: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      heading: { type: Type.STRING },
+                      paragraphs: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    },
+                    required: ['heading', 'paragraphs'],
+                  },
+                },
+                annexures: { type: Type.ARRAY, items: { type: Type.STRING } },
+                signatureLines: { type: Type.ARRAY, items: { type: Type.STRING } },
               },
-              required: ['id', 'title', 'content'],
+              required: ['id', 'title', 'headerLines', 'sections', 'signatureLines'],
             },
           },
         },
@@ -541,24 +562,98 @@ For each template, write a crisp, authentic official Sri Lankan submission with 
     },
   });
 
-  const parsed = safeParseJsonObject<{
-    documents?: Array<{ id?: string; title?: string; content?: string }>;
-  }>(response.text);
-  const byId = new globalThis.Map<string, { title?: string; content?: string }>();
+  type StructuredPackDoc = {
+    id?: string;
+    title?: string;
+    captionLines?: string[];
+    headerLines?: string[];
+    sections?: Array<{ heading?: string; paragraphs?: string[] }>;
+    annexures?: string[];
+    signatureLines?: string[];
+    content?: string;
+  };
+
+  const parsed = safeParseJsonObject<{ documents?: StructuredPackDoc[] }>(response.text);
+  const byId = new globalThis.Map<string, StructuredPackDoc>();
   for (const d of parsed.documents || []) {
     if (d.id) byId.set(d.id, d);
   }
   const nowIso = new Date().toISOString();
   return templates.map((tpl, idx) => {
     const matched = byId.get(tpl.id) || parsed.documents?.[idx];
-    const content = sanitizeAiText(matched?.content || '');
+    let assembled = '';
+    if (matched?.sections && matched.sections.length > 0) {
+      const parts: string[] = [];
+      if (matched.captionLines && matched.captionLines.length > 0) {
+        parts.push(matched.captionLines.map((l) => sanitizeAiText(l)).filter(Boolean).join('\n'));
+      }
+      if (matched.headerLines && matched.headerLines.length > 0) {
+        parts.push(matched.headerLines.map((l) => sanitizeAiText(l)).filter(Boolean).join('\n'));
+      }
+      for (const sec of matched.sections) {
+        if (sec.heading) {
+          parts.push(sanitizeAiText(sec.heading));
+        }
+        if (Array.isArray(sec.paragraphs)) {
+          for (const p of sec.paragraphs) {
+            const cleanP = sanitizeAiText(p);
+            if (cleanP) parts.push(cleanP);
+          }
+        }
+      }
+      if (matched.annexures && matched.annexures.length > 0) {
+        parts.push('SCHEDULE OF ANNEXURES');
+        parts.push(
+          matched.annexures
+            .map((a) => `- ${sanitizeAiText(a).replace(/^[-*•]\s*/, '')}`)
+            .join('\n')
+        );
+      }
+      if (matched.signatureLines && matched.signatureLines.length > 0) {
+        parts.push(matched.signatureLines.map((l) => sanitizeAiText(l)).filter(Boolean).join('\n'));
+      }
+      assembled = parts.filter(Boolean).join('\n\n');
+    } else if (matched?.content) {
+      assembled = sanitizeAiText(matched.content);
+    }
+
+    const fallbackText = `FORMAL SUBMISSION: ${tpl.title.toUpperCase()}
+
+To: ${params.authorityName}
+From: ${params.userFacts.complainantName}, ${params.userFacts.complainantAddress}
+Respondent: ${params.userFacts.respondentName} (${params.userFacts.respondentAddress})
+Incident Date: ${params.userFacts.incidentDate}
+Date: ${todayStr}
+
+1. STATEMENT OF FACTS
+
+${chronologyBlock}
+
+2. STATUTORY GROUNDS
+
+${params.verifiedStatutes.join(', ')}
+
+3. RELIEF SOUGHT
+
+${params.userFacts.reliefRequested}
+
+4. SCHEDULE OF ANNEXURES
+
+- Copy of National Identity Card (NIC)
+- Supporting receipts, letters, and contracts
+
+Yours faithfully,
+
+____________________________
+${params.userFacts.complainantName}
+NIC No.: ____________________
+Date: ${todayStr}`;
+
     return {
       id: tpl.id,
       title: sanitizeAiText(tpl.title),
       templateType: tpl.templateType,
-      content:
-        content ||
-        `FORMAL SUBMISSION: ${tpl.title.toUpperCase()}\nDate: ${todayStr}\n\nTo:\n${params.authorityName}\n\nFrom:\n${params.userFacts.complainantName}\n${params.userFacts.complainantAddress}\n\nRespondent / Opposite Party:\n${params.userFacts.respondentName} (${params.userFacts.respondentAddress})\nDate of Incident: ${params.userFacts.incidentDate}\n\n1. STATEMENT OF FACTS\n${chronologyBlock}\n\n2. STATUTORY GROUNDS\n${params.verifiedStatutes.join(', ')}\n\n3. RELIEF SOUGHT\n${params.userFacts.reliefRequested}\n\n4. SCHEDULE OF ANNEXURES\n- Copy of National Identity Card (NIC)\n- Supporting receipts, letters, and contracts\n\nYours faithfully,\n\n____________________________\n${params.userFacts.complainantName}\nNIC No.: ____________________\nDate: ${todayStr}`,
+      content: normalizeStructuredLegalDocument(assembled || fallbackText),
       generatedAt: nowIso,
       verified: false,
     };
@@ -595,7 +690,7 @@ ${params.existingContent}`,
       thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
     },
   });
-  return sanitizeAiText(response.text || params.existingContent);
+  return normalizeStructuredLegalDocument(sanitizeAiText(response.text || params.existingContent));
 }
 
 export async function summarizeUploadedDocument(params: {
@@ -707,7 +802,7 @@ Follow exact Sri Lankan court formatting conventions (formal Court Caption, Case
     },
   });
 
-  return sanitizeAiText(response.text || '');
+  return normalizeStructuredLegalDocument(sanitizeAiText(response.text || ''));
 }
 
 export async function translateLegalText(params: {
@@ -748,7 +843,10 @@ export async function translateLegalText(params: {
     plainExplanation?: string;
   }>(response.text);
   return {
-    formalTranslation: sanitizeAiText(parsed.formalTranslation || ''),
+    formalTranslation:
+      params.mode === 'document'
+        ? normalizeStructuredLegalDocument(sanitizeAiText(parsed.formalTranslation || ''))
+        : sanitizeAiText(parsed.formalTranslation || ''),
     plainExplanation: sanitizeAiText(parsed.plainExplanation || ''),
   };
 }
@@ -779,7 +877,7 @@ Material Facts: ${params.facts}`,
     },
   });
 
-  return sanitizeAiText(response.text || '');
+  return normalizeStructuredLegalDocument(sanitizeAiText(response.text || ''));
 }
 
 export async function generateStandaloneDocument(params: {
@@ -810,7 +908,7 @@ Include formal Sri Lankan headings/caption, jurisdiction & prescription complian
     },
   });
 
-  return sanitizeAiText(response.text || '');
+  return normalizeStructuredLegalDocument(sanitizeAiText(response.text || ''));
 }
 
 export async function runPremiumDeskAssist(params: {
@@ -852,7 +950,7 @@ Facts / Objective: ${params.facts}`,
     },
   });
 
-  return sanitizeAiText(response.text || '');
+  return normalizeStructuredLegalDocument(sanitizeAiText(response.text || ''));
 }
 
 export async function askStudentAssistant(params: {
@@ -1455,4 +1553,256 @@ All Sinhala (Si) and Tamil (Ta) fields must be pure natural script with exact Ac
   } catch {
     return [];
   }
+}
+
+export async function assistWorkflowDrafting(params: {
+  language: string;
+  stepTitle: string;
+  docTitle: string;
+  baseTemplateText: string;
+  savedDataJson: Record<string, unknown>;
+  userInstruction?: string;
+}): Promise<string> {
+  const targetLang = languageLabel(params.language);
+  const todayStr = new Date().toISOString().slice(0, 10);
+
+  const response = await callGeminiWithRetry({
+    model: FAST_MODEL_NAME,
+    contents: `Refine and render the following Sri Lankan legal workflow document strictly in ${targetLang}.
+Step: ${params.stepTitle}
+Document Title: ${params.docTitle}
+Date: ${todayStr}
+Saved Case/Matter JSON (use ONLY these verified facts; insert "[TO BE CONFIRMED]" for any missing field):
+${JSON.stringify(params.savedDataJson).slice(0, 8000)}
+
+${params.userInstruction ? `Practitioner Note: ${params.userInstruction}\n` : ''}
+BASE TEMPLATE TO REFINE:
+${params.baseTemplateText.slice(0, 9000)}`,
+    config: {
+      systemInstruction: `Draft strictly in ${targetLang}. NEVER invent facts, statutory numbers, prescription deadlines, or case citations not present in the Saved Case JSON or Base Template (mark any unverified authority "[TO BE CONFIRMED]"). Append the footer line "Draft for review by an Attorney-at-Law" at the bottom. ${STRICT_STYLE_RULES}`,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+    },
+  });
+
+  return normalizeStructuredLegalDocument(sanitizeAiText(response.text || params.baseTemplateText));
+}
+
+export interface CourtroomClassificationResult {
+  actionType:
+    | 'opening'
+    | 'examine_chief'
+    | 'examine_cross'
+    | 're_examine'
+    | 'objection'
+    | 'tender_exhibit'
+    | 'submission_law'
+    | 'answer_bench'
+    | 'etiquette_only'
+    | 'irrelevant_or_improper';
+  isLeadingQuestion: boolean;
+  callsForHearsay: boolean;
+  outsidePleadings: boolean;
+  refersUnlistedDocument: boolean;
+  oralVaryingWritten: boolean;
+  policeConfessionAttempt: boolean;
+  isArgumentativeOrCompound: boolean;
+  addressedBenchProperly: boolean;
+  citesAuthorityOrRecord: boolean;
+  briefObservationEn: string;
+}
+
+export async function classifyCourtroomUtteranceAI(params: {
+  courtType: 'dc' | 'mc' | 'hc' | 'ca' | 'sc';
+  userSide: string;
+  currentStepNumber: number;
+  currentStepTitle: string;
+  userMessage: string;
+  caseBible: Record<string, unknown>;
+  recentTranscript: Array<{ speaker: string; text: string }>;
+}): Promise<CourtroomClassificationResult> {
+  const classifyResp = await callGeminiWithRetry({
+    model: FAST_MODEL_NAME,
+    contents: `Court Type: ${params.courtType.toUpperCase()} | Side: ${params.userSide} | Step ${params.currentStepNumber}: ${params.currentStepTitle}
+Case Bible Facts (JSON): ${JSON.stringify(params.caseBible).slice(0, 5000)}
+Recent Transcript:
+${params.recentTranscript
+  .slice(-5)
+  .map((t) => `${t.speaker}: ${t.text}`)
+  .join('\n')}
+
+COUNSEL UTTERANCE TO CLASSIFY:
+${params.userMessage}`,
+    config: {
+      systemInstruction:
+        'You are a Sri Lankan trial procedure classifier. Inspect Counsel utterance strictly against the Case Bible and Evidence Ordinance principles and output structured boolean flags. Do not invent citations.',
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          actionType: { type: Type.STRING },
+          isLeadingQuestion: { type: Type.BOOLEAN },
+          callsForHearsay: { type: Type.BOOLEAN },
+          outsidePleadings: { type: Type.BOOLEAN },
+          refersUnlistedDocument: { type: Type.BOOLEAN },
+          oralVaryingWritten: { type: Type.BOOLEAN },
+          policeConfessionAttempt: { type: Type.BOOLEAN },
+          isArgumentativeOrCompound: { type: Type.BOOLEAN },
+          addressedBenchProperly: { type: Type.BOOLEAN },
+          citesAuthorityOrRecord: { type: Type.BOOLEAN },
+          briefObservationEn: { type: Type.STRING },
+        },
+        required: [
+          'actionType',
+          'isLeadingQuestion',
+          'callsForHearsay',
+          'outsidePleadings',
+          'refersUnlistedDocument',
+          'oralVaryingWritten',
+          'policeConfessionAttempt',
+          'isArgumentativeOrCompound',
+          'addressedBenchProperly',
+          'citesAuthorityOrRecord',
+          'briefObservationEn',
+        ],
+      },
+    },
+  });
+
+  const clsRaw = safeParseJsonObject<Partial<CourtroomClassificationResult>>(classifyResp.text);
+  return {
+    actionType: (clsRaw.actionType as CourtroomClassificationResult['actionType']) || 'submission_law',
+    isLeadingQuestion: Boolean(clsRaw.isLeadingQuestion),
+    callsForHearsay: Boolean(clsRaw.callsForHearsay),
+    outsidePleadings: Boolean(clsRaw.outsidePleadings),
+    refersUnlistedDocument: Boolean(clsRaw.refersUnlistedDocument),
+    oralVaryingWritten: Boolean(clsRaw.oralVaryingWritten),
+    policeConfessionAttempt: Boolean(clsRaw.policeConfessionAttempt),
+    isArgumentativeOrCompound: Boolean(clsRaw.isArgumentativeOrCompound),
+    addressedBenchProperly: Boolean(clsRaw.addressedBenchProperly),
+    citesAuthorityOrRecord: Boolean(clsRaw.citesAuthorityOrRecord),
+    briefObservationEn: sanitizeAiText(clsRaw.briefObservationEn || 'Submission recorded.'),
+  };
+}
+
+export async function phraseCourtroomResponseAI(params: {
+  courtType: 'dc' | 'mc' | 'hc' | 'ca' | 'sc';
+  courtLanguage: string;
+  userSide: string;
+  difficulty: 'learner' | 'standard' | 'hard';
+  currentStepNumber: number;
+  currentStepTitle: string;
+  userMessage: string;
+  caseBible: Record<string, unknown>;
+  fixedRuleOutcome: {
+    triggeredRuleCodes: string[];
+    rulingDirection: 'none' | 'warn' | 'sustained_against_user' | 'sustained_for_user' | 'praise';
+    ruleExplanation: string;
+  };
+}): Promise<{
+  nextSpeakerRole: 'judge' | 'opposing_counsel' | 'witness' | 'interpreter';
+  nextSpeakerName: string;
+  replyText: string;
+  opposingObjectionText?: string;
+  benchInterventionText?: string;
+  suggestedHintEn?: string;
+}> {
+  const targetLang = languageLabel(params.courtLanguage);
+
+  const personaResp = await callGeminiWithRetry({
+    model: FAST_MODEL_NAME,
+    contents: `Respond strictly in ${targetLang} inside this Sri Lankan ${params.courtType.toUpperCase()} hearing.
+Difficulty: ${params.difficulty}
+Step ${params.currentStepNumber}: ${params.currentStepTitle}
+Counsel Side: ${params.userSide}
+Counsel Spoke: "${params.userMessage}"
+
+FIXED RULE ENGINE DECISION (YOU MUST OBEY THIS RULING - DO NOT OVERRIDE IT):
+- Ruling Direction: ${params.fixedRuleOutcome.rulingDirection}
+- Triggered Rules: ${params.fixedRuleOutcome.triggeredRuleCodes.join(', ') || 'None'}
+- Legal Guidance: ${params.fixedRuleOutcome.ruleExplanation || 'Proceed with examination or submission.'}
+
+PRIVATE CASE BIBLE (ONLY FACTS/DOCUMENTS ALLOWED - DO NOT INVENT ANY CASE CITATIONS; IF AN AUTHORITY IS NEEDED WRITE "[AUTHORITY TO BE ADDED]", IF A SENTENCE IS NEEDED WRITE "[SENTENCE RANGE TO BE CONFIRMED]"):
+${JSON.stringify(params.caseBible).slice(0, 6000)}`,
+    config: {
+      systemInstruction: `You voice the Bench (Judge/Magistrate/Lordships), Opposing Counsel, or Witness in a Sri Lankan ${params.courtType.toUpperCase()} simulation in ${targetLang}.
+STRICT RULES:
+1. NEVER invent case law citations or unverified statutory section numbers. Use "[AUTHORITY TO BE ADDED]" or "[SENTENCE RANGE TO BE CONFIRMED]" when specific unverified numbers arise.
+2. NEVER contradict the FIXED RULE ENGINE DECISION above.
+3. Keep spoken dialogue realistic, concise (2-4 sentences per speaker), and faithful to Sri Lankan courtroom etiquette.
+4. NEVER use em-dash "—"; always use hyphen "-".`,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          nextSpeakerRole: { type: Type.STRING },
+          nextSpeakerName: { type: Type.STRING },
+          replyText: { type: Type.STRING },
+          opposingObjectionText: { type: Type.STRING },
+          benchInterventionText: { type: Type.STRING },
+          suggestedHintEn: { type: Type.STRING },
+        },
+        required: ['nextSpeakerRole', 'nextSpeakerName', 'replyText'],
+      },
+    },
+  });
+
+  const replyParsed = safeParseJsonObject<{
+    nextSpeakerRole?: string;
+    nextSpeakerName?: string;
+    replyText?: string;
+    opposingObjectionText?: string;
+    benchInterventionText?: string;
+    suggestedHintEn?: string;
+  }>(personaResp.text);
+
+  const allowedRoles = ['judge', 'opposing_counsel', 'witness', 'interpreter'] as const;
+  const roleCandidate = replyParsed.nextSpeakerRole as (typeof allowedRoles)[number];
+  const nextSpeakerRole = allowedRoles.includes(roleCandidate) ? roleCandidate : 'judge';
+
+  return {
+    nextSpeakerRole,
+    nextSpeakerName: sanitizeAiText(
+      replyParsed.nextSpeakerName ||
+        (nextSpeakerRole === 'witness'
+          ? 'Witness in Box'
+          : nextSpeakerRole === 'opposing_counsel'
+          ? 'Opposing Counsel'
+          : 'Presiding Judge')
+    ),
+    replyText: sanitizeAiText(
+      replyParsed.replyText || 'Counsel may proceed to the next point based on the settled record.'
+    ),
+    opposingObjectionText: replyParsed.opposingObjectionText
+      ? sanitizeAiText(replyParsed.opposingObjectionText)
+      : undefined,
+    benchInterventionText: replyParsed.benchInterventionText
+      ? sanitizeAiText(replyParsed.benchInterventionText)
+      : undefined,
+    suggestedHintEn: replyParsed.suggestedHintEn
+      ? sanitizeAiText(replyParsed.suggestedHintEn)
+      : undefined,
+  };
+}
+
+export async function evaluateCourtroomTurnAI(params: {
+  courtType: 'dc' | 'mc' | 'hc' | 'ca' | 'sc';
+  courtLanguage: string;
+  userSide: string;
+  difficulty: 'learner' | 'standard' | 'hard';
+  currentStepNumber: number;
+  currentStepTitle: string;
+  userMessage: string;
+  caseBible: Record<string, unknown>;
+  recentTranscript: Array<{ speaker: string; text: string }>;
+  fixedRuleOutcome: {
+    triggeredRuleCodes: string[];
+    rulingDirection: 'none' | 'warn' | 'sustained_against_user' | 'sustained_for_user' | 'praise';
+    ruleExplanation: string;
+  };
+}) {
+  const classification = await classifyCourtroomUtteranceAI(params);
+  const phrased = await phraseCourtroomResponseAI(params);
+  return { classification, ...phrased };
 }

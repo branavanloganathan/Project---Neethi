@@ -86,6 +86,7 @@ import {
   setNeethiSessionCookie,
   signNeethiToken,
 } from './src/middleware/auth.ts';
+import { createWorkflowRouter } from './src/routes/workflowRoutes.ts';
 
 const app = express();
 const PORT = 3000;
@@ -3780,6 +3781,8 @@ app.post('/api/pro/addons/activate', requireAuth, async (req: AuthRequest, res) 
     res.status(500).json({ error: 'Failed to update add-on status.' });
   }
 });
+
+app.use('/api/pro', createWorkflowRouter({ requireDesk }));
 
 // ---------------- START SERVER & VITE MIDDLEWARE ----------------
 

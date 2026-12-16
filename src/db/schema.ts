@@ -599,12 +599,179 @@ export const assistantMessages = pgTable('assistant_messages', {
   createdAt: timestamp('created_at').defaultNow(),
 });
 
+export const caseStepData = pgTable('case_step_data', {
+  id: serial('id').primaryKey(),
+  chamberCaseId: integer('chamber_case_id')
+    .references(() => chamberCases.id, { onDelete: 'cascade' })
+    .notNull(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  phaseNumber: integer('phase_number').notNull(),
+  stepNumber: integer('step_number').notNull(),
+  stepKey: text('step_key').notNull(),
+  status: text('status').notNull().default('not_started'), // 'not_started' | 'in_progress' | 'verified'
+  formDataJson: jsonb('form_data_json').$type<Record<string, unknown>>().notNull().default({}),
+  validationFlagsJson: jsonb('validation_flags_json')
+    .$type<Record<string, boolean>>()
+    .notNull()
+    .default({}),
+  otpVerifiedJson: jsonb('otp_verified_json')
+    .$type<Record<string, boolean>>()
+    .notNull()
+    .default({}),
+  verifiedAt: timestamp('verified_at'),
+  updatedAt: timestamp('updated_at').defaultNow(),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const caseDocuments = pgTable('case_documents', {
+  id: serial('id').primaryKey(),
+  chamberCaseId: integer('chamber_case_id')
+    .references(() => chamberCases.id, { onDelete: 'cascade' })
+    .notNull(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  phaseNumber: integer('phase_number').notNull(),
+  stepNumber: integer('step_number').notNull(),
+  docType: text('doc_type').notNull(),
+  language: text('language').notNull().default('en'),
+  title: text('title').notNull(),
+  contentText: text('content_text').notNull(),
+  reviewStatus: text('review_status').notNull().default('draft_for_aal_review'),
+  metadataJson: jsonb('metadata_json').$type<Record<string, unknown>>().notNull().default({}),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const adrMatters = pgTable('adr_matters', {
+  id: serial('id').primaryKey(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  matterCode: text('matter_code').notNull().unique(),
+  moduleType: text('module_type').notNull(), // 'community_mediation' | 'commercial_mediation' | 'arbitration' | 'award_enforcement'
+  linkedCaseId: integer('linked_case_id').references(() => chamberCases.id, {
+    onDelete: 'set null',
+  }),
+  title: text('title').notNull(),
+  claimValueLkr: bigint('claim_value_lkr', { mode: 'number' }).notNull().default(0),
+  district: text('district').notNull().default('Colombo'),
+  status: text('status').notNull().default('active'), // 'active' | 'settled' | 'non_settled' | 'award_rendered'
+  currentStep: integer('current_step').notNull().default(1),
+  dataJson: jsonb('data_json').$type<Record<string, unknown>>().notNull().default({}),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const adrStepData = pgTable('adr_step_data', {
+  id: serial('id').primaryKey(),
+  adrMatterId: integer('adr_matter_id')
+    .references(() => adrMatters.id, { onDelete: 'cascade' })
+    .notNull(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  moduleNumber: integer('module_number').notNull(),
+  stepNumber: integer('step_number').notNull(),
+  status: text('status').notNull().default('not_started'),
+  formDataJson: jsonb('form_data_json').$type<Record<string, unknown>>().notNull().default({}),
+  outputText: text('output_text').default(''),
+  verifiedAt: timestamp('verified_at'),
+  updatedAt: timestamp('updated_at').defaultNow(),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const courtLanguageRules = pgTable('court_language_rules', {
+  id: serial('id').primaryKey(),
+  district: text('district').notNull().unique(),
+  province: text('province').notNull(),
+  courtLanguage: text('court_language').notNull(), // 'si' | 'ta'
+  englishPermittedUnderArt24_4: boolean('english_permitted_under_art24_4').notNull().default(false),
+  gazetteNoteEn: text('gazette_note_en').notNull().default(''),
+  legalNote: text('legal_note')
+    .notNull()
+    .default('Constitution Article 24 - to be verified by an Attorney-at-Law'),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const simSessions = pgTable('sim_sessions', {
+  id: serial('id').primaryKey(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  chamberCaseId: integer('chamber_case_id').references(() => chamberCases.id, {
+    onDelete: 'set null',
+  }),
+  courtType: text('court_type').notNull(), // 'dc' | 'mc' | 'hc' | 'ca' | 'sc'
+  district: text('district').notNull().default('Colombo'),
+  courtLanguage: text('court_language').notNull().default('en'),
+  userSide: text('user_side').notNull(), // 'plaintiff_prosecution' | 'defendant_accused' | 'petitioner' | 'respondent' | 'appellant'
+  difficulty: text('difficulty').notNull().default('standard'), // 'learner' | 'standard' | 'hard'
+  showHints: boolean('show_hints').notNull().default(true),
+  timerEnabled: boolean('timer_enabled').notNull().default(true),
+  currentStepIndex: integer('current_step_index').notNull().default(0),
+  totalXp: integer('total_xp').notNull().default(0),
+  status: text('status').notNull().default('active'), // 'active' | 'completed'
+  caseBibleJson: jsonb('case_bible_json').$type<Record<string, unknown>>().notNull().default({}),
+  exhibitsJson: jsonb('exhibits_json')
+    .$type<Array<{ mark: string; title: string; status: string; notes: string }>>()
+    .notNull()
+    .default([]),
+  startedAt: timestamp('started_at').defaultNow(),
+  completedAt: timestamp('completed_at'),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const simTurns = pgTable('sim_turns', {
+  id: serial('id').primaryKey(),
+  simSessionId: integer('sim_session_id')
+    .references(() => simSessions.id, { onDelete: 'cascade' })
+    .notNull(),
+  turnNumber: integer('turn_number').notNull(),
+  stepIndex: integer('step_index').notNull(),
+  speakerRole: text('speaker_role').notNull(), // 'judge' | 'user_counsel' | 'opposing_counsel' | 'witness' | 'registrar' | 'interpreter' | 'jury'
+  speakerName: text('speaker_name').notNull(),
+  language: text('language').notNull().default('en'),
+  messageText: text('message_text').notNull(),
+  classificationJson: jsonb('classification_json')
+    .$type<Record<string, unknown>>()
+    .notNull()
+    .default({}),
+  ruleEvalJson: jsonb('rule_eval_json').$type<Record<string, unknown>>().notNull().default({}),
+  xpDelta: integer('xp_delta').notNull().default(0),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const simScores = pgTable('sim_scores', {
+  id: serial('id').primaryKey(),
+  simSessionId: integer('sim_session_id')
+    .references(() => simSessions.id, { onDelete: 'cascade' })
+    .notNull(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  pleadingAlignmentScore: integer('pleading_alignment_score').notNull().default(0),
+  evidenceRulesScore: integer('evidence_rules_score').notNull().default(0),
+  examinationTechniqueScore: integer('examination_technique_score').notNull().default(0),
+  courtEtiquetteScore: integer('court_etiquette_score').notNull().default(0),
+  objectionHandlingScore: integer('objection_handling_score').notNull().default(0),
+  totalXp: integer('total_xp').notNull().default(0),
+  missedRulesJson: jsonb('missed_rules_json').$type<string[]>().notNull().default([]),
+  debriefSummary: text('debrief_summary').notNull().default(''),
+  savedToPhase5DocId: integer('saved_to_phase5_doc_id'),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
 export const usersRelations = relations(users, ({ many }) => ({
   matters: many(matters),
   chamberCases: many(chamberCases),
   uploads: many(userUploads),
   proDeskSessions: many(proDeskSessions),
   assistantMessages: many(assistantMessages),
+  adrMatters: many(adrMatters),
+  simSessions: many(simSessions),
 }));
 
 export const primaryLegislationRelations = relations(primaryLegislation, ({ many }) => ({
@@ -617,4 +784,17 @@ export const chamberCasesRelations = relations(chamberCases, ({ many }) => ({
   witnesses: many(caseWitnesses),
   clocks: many(statutoryClocks),
   pleadings: many(pleadingDrafts),
+  stepData: many(caseStepData),
+  documents: many(caseDocuments),
+  simSessions: many(simSessions),
 }));
+
+export const adrMattersRelations = relations(adrMatters, ({ many }) => ({
+  steps: many(adrStepData),
+}));
+
+export const simSessionsRelations = relations(simSessions, ({ many }) => ({
+  turns: many(simTurns),
+  scores: many(simScores),
+}));
+

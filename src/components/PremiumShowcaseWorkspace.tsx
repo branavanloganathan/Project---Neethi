@@ -43,8 +43,13 @@ import {
   type BillingCycle,
   type PrimaryDeskCode,
 } from '../lib/pricing-and-districts';
+import { auth } from '../lib/firebase';
 import { LawyerProWorkspace } from './LawyerProWorkspace';
 import { ProPluginsAndLibrary, type ProPluginTab } from './ProPluginsAndLibrary';
+import { CourtroomSimulationWorkspace } from './simulation/CourtroomSimulationWorkspace';
+import { AdrGuidedWorkspace } from './workflow/AdrGuidedWorkspace';
+import { GuidedCaseWorkspace } from './workflow/GuidedCaseWorkspace';
+import { StructuredDocumentView } from './common/StructuredDocumentView';
 
 interface CaseRow {
   id: number;
@@ -278,7 +283,23 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
   const [checkoutStatusMsg, setCheckoutStatusMsg] = useState<string | null>(null);
 
   const [activeDesk, setActiveDesk] = useState<DeskId>('practice');
-  const [practiceTab, setPracticeTab] = useState<'simulator' | 'chamber'>('simulator');
+  const [practiceTab, setPracticeTab] = useState<'guided' | 'sim' | 'simulator' | 'chamber'>('guided');
+  const [requestedPracticePhase, setRequestedPracticePhase] = useState<number | null>(null);
+  const [requestedPracticeCaseId, setRequestedPracticeCaseId] = useState<number | null>(null);
+  const [simCaseId, setSimCaseId] = useState<number | null>(null);
+
+  const getProAuthHeaders = useCallback(async (): Promise<Record<string, string>> => {
+    const headers: Record<string, string> = { 'X-Requested-With': 'NeethiClient' };
+    try {
+      const token = auth.currentUser ? await auth.currentUser.getIdToken() : null;
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+    } catch {
+      // Fall back to cookie-backed session if Firebase token retrieval fails
+    }
+    return headers;
+  }, []);
 
   // Specialist desk form state (Practice Sim, Corporate, Banking, ADR)
   const [deskSubSector, setDeskSubSector] = useState('Examination-in-Chief & Cross-Examination');
@@ -1649,6 +1670,28 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
                   <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-1">
                     <button
                       type="button"
+                      onClick={() => setPracticeTab('guided')}
+                      className={`min-h-[40px] rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                        practiceTab === 'guided'
+                          ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                          : 'text-zinc-600 dark:text-zinc-300'
+                      }`}
+                    >
+                      Guided Case Workspace (Phases 1-8)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPracticeTab('sim')}
+                      className={`min-h-[40px] rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                        practiceTab === 'sim'
+                          ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950'
+                          : 'text-zinc-600 dark:text-zinc-300'
+                      }`}
+                    >
+                      Courtroom Simulation
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setPracticeTab('simulator')}
                       className={`min-h-[40px] rounded-lg px-3 py-1.5 text-xs font-semibold ${
                         practiceTab === 'simulator'
@@ -1698,11 +1741,59 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
                 </div>
               ) : (
                 <>
-                  {/* DESK 1A / 2 / 3 / 4: LIVE SPECIALIST LEGAL WORKSTATION */}
+                  {/* DESK 1G: GUIDED CASE WORKSPACE (PHASES 1-8) */}
+                  {activeDesk === 'practice' && practiceTab === 'guided' && (
+                    <GuidedCaseWorkspace
+                      language={lang}
+                      getAuthHeaders={getProAuthHeaders}
+                      requestedPhase={requestedPracticePhase}
+                      requestedCaseId={requestedPracticeCaseId}
+                      onClearNavigationRequest={() => {
+                        setRequestedPracticePhase(null);
+                        setRequestedPracticeCaseId(null);
+                      }}
+                      onOpenSimulation={(caseId) => {
+                        setSimCaseId(caseId);
+                        setPracticeTab('sim');
+                      }}
+                      onOpenAdr={() => {
+                        setActiveDesk('adr');
+                      }}
+                    />
+                  )}
+
+                  {/* DESK 1S: 5-COURT INTERACTIVE SVG COURTROOM SIMULATION */}
+                  {activeDesk === 'practice' && practiceTab === 'sim' && (
+                    <CourtroomSimulationWorkspace
+                      language={lang}
+                      preselectedCaseId={simCaseId}
+                      getAuthHeaders={getProAuthHeaders}
+                      onNavigateToCasePhase={(phase, caseId) => {
+                        setRequestedPracticePhase(phase);
+                        setRequestedPracticeCaseId(caseId);
+                        setPracticeTab('guided');
+                      }}
+                    />
+                  )}
+
+                  {/* DESK 4: GUIDED ADR WORKSPACE (PHASE 9 MODULES 1-4) */}
+                  {activeDesk === 'adr' && (
+                    <AdrGuidedWorkspace
+                      language={lang}
+                      getAuthHeaders={getProAuthHeaders}
+                      onNavigateToPracticePhase={(phase, caseId) => {
+                        setRequestedPracticePhase(phase);
+                        setRequestedPracticeCaseId(caseId ?? null);
+                        setActiveDesk('practice');
+                        setPracticeTab('guided');
+                      }}
+                    />
+                  )}
+
+                  {/* DESK 1A / 2 / 3: LIVE SPECIALIST LEGAL WORKSTATION */}
                   {((activeDesk === 'practice' && practiceTab === 'simulator') ||
                     activeDesk === 'corporate' ||
-                    activeDesk === 'banking' ||
-                    activeDesk === 'adr') && (
+                    activeDesk === 'banking') && (
                     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 pt-2">
                       <form
                         onSubmit={handleRunDeskAssist}
@@ -1835,12 +1926,15 @@ export const PremiumShowcaseWorkspace: React.FC<PremiumShowcaseWorkspaceProps> =
                           </div>
                         )}
 
-                        <pre className="min-h-[260px] max-h-[420px] overflow-y-auto whitespace-pre-wrap rounded-lg bg-zinc-50 dark:bg-zinc-950 p-4 font-sans text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
-                          {(activeSession && activeSession.deskType === currentDeskKey
-                            ? activeSession.responseText
-                            : filteredDeskSessions[0]?.responseText) ||
-                            'Submit facts on the left to run this specialist legal desk and download formatted official outputs.'}
-                        </pre>
+                        <StructuredDocumentView
+                          text={
+                            (activeSession && activeSession.deskType === currentDeskKey
+                              ? activeSession.responseText
+                              : filteredDeskSessions[0]?.responseText) || ''
+                          }
+                          emptyPlaceholder="Submit facts on the left to run this specialist legal desk and download formatted official outputs."
+                          className="min-h-[260px] max-h-[420px] overflow-y-auto"
+                        />
                       </div>
                     </div>
                   )}

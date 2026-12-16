@@ -2,6 +2,7 @@ import { count, eq, inArray, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   caseReports,
+  courtLanguageRules,
   gazetteNotifications,
   legalDictionary,
   legalNews,
@@ -11,6 +12,7 @@ import {
   verifiedLegalDirectory,
 } from './schema.ts';
 import { AREA_CHANNEL_METADATA, VERIFIED_LEGAL_DIRECTORY_SEED } from './publicRegistrySeed.ts';
+import { SRI_LANKA_DISTRICTS } from '../lib/pricing-and-districts.ts';
 
 const CHECKED_DATE = '2026-12-08';
 
@@ -71,8 +73,49 @@ async function syncPublicRegistryAndDirectory() {
   }
 }
 
+async function syncCourtLanguageRules() {
+  try {
+    const [{ value: langCount }] = await db
+      .select({ value: count() })
+      .from(courtLanguageRules);
+    if (langCount >= SRI_LANKA_DISTRICTS.length) return;
+
+    const tamilProvinces = new Set(['Northern', 'Eastern']);
+    const englishGazettedDistricts = new Set(['Colombo']);
+
+    for (const d of SRI_LANKA_DISTRICTS) {
+      const courtLanguage = tamilProvinces.has(d.province) ? 'ta' : 'si';
+      const englishPermitted = englishGazettedDistricts.has(d.nameEn);
+      await db
+        .insert(courtLanguageRules)
+        .values({
+          district: d.nameEn,
+          province: d.province,
+          courtLanguage,
+          englishPermittedUnderArt24_4: englishPermitted,
+          gazetteNoteEn: englishPermitted
+            ? 'Constitution Article 24(4) & Gazette Extraordinary permits English in Colombo CHC / designated courts - to be verified by a lawyer'
+            : 'Constitution Article 24(1)-(2) language of record and administration - to be verified by a lawyer',
+          legalNote:
+            'Constitution Article 24 (Northern/Eastern Tamil; all other provinces Sinhala; Art. 24(4) English flag) - to be verified by an Attorney-at-Law',
+        })
+        .onConflictDoUpdate({
+          target: courtLanguageRules.district,
+          set: {
+            province: d.province,
+            courtLanguage,
+            englishPermittedUnderArt24_4: englishPermitted,
+          },
+        });
+    }
+  } catch (err) {
+    console.warn('syncCourtLanguageRules skipped:', err);
+  }
+}
+
 export async function ensureSeeded() {
   try {
+    await syncCourtLanguageRules();
     const [{ value: rightsCount }] = await db.select({ value: count() }).from(rightsMaps);
     const [{ value: dirCount }] = await db.select({ value: count() }).from(verifiedLegalDirectory);
     const [sampleRight] = await db

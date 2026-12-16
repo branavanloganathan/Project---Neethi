@@ -23,6 +23,7 @@ import { downloadOfficialDocumentPdf } from '../lib/pdf';
 import { PHASE_3_SECTIONS } from '../lib/phase3-checklists';
 import { getSubscriptionStatus } from '../lib/pricing-and-districts';
 import { ProPluginsAndLibrary, type ProPluginTab } from './ProPluginsAndLibrary';
+import { StructuredDocumentView } from './common/StructuredDocumentView';
 
 type ProSection = 'chamber' | 'advisor' | 'secretary' | ProPluginTab;
 
@@ -1035,9 +1036,10 @@ export const LawyerProWorkspace: React.FC = () => {
                         <span>Download Official Opinion</span>
                       </button>
                     </div>
-                    <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap rounded-xl bg-zinc-50 dark:bg-zinc-950 p-3 font-sans text-xs">
-                      {advisorMemo}
-                    </pre>
+                    <StructuredDocumentView
+                      text={advisorMemo}
+                      className="max-h-64 overflow-y-auto"
+                    />
                   </div>
                 )}
               </div>
@@ -1203,9 +1205,10 @@ export const LawyerProWorkspace: React.FC = () => {
                           </button>
                         </div>
                       </div>
-                      <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap font-sans text-xs text-zinc-800 dark:text-zinc-200">
-                        {p.content}
-                      </pre>
+                      <StructuredDocumentView
+                        text={p.content}
+                        className="max-h-72 overflow-y-auto bg-white dark:bg-zinc-900"
+                      />
                     </div>
                   ))
                 )}
